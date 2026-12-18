@@ -273,7 +273,9 @@ pub struct PublishedColumn {
 /// [`PublishedColumn`]: the one small function besides `column` calling a
 /// small reader and then `rail()`, and its calls that follow a `rail()` call.
 ///
-/// arm64 builds end it in a jump to an outlined epilogue, which calls nothing.
+/// 2.0.101652 also inlines it into a second such function that adds to the
+/// width, which leaves the column the smallest of them. arm64 builds end it
+/// in a jump to an outlined epilogue, which calls nothing.
 pub fn published_column(ix: &Index<'_>, sidebar: &ChannelSidebar) -> Found<PublishedColumn> {
    let small = |func: usize| ix.func(func).is_ok_and(|func| func.size() <= SMALL);
    let mut found = ix
@@ -291,6 +293,8 @@ pub fn published_column(ix: &Index<'_>, sidebar: &ChannelSidebar) -> Found<Publi
       .collect::<Vec<_>>();
    found.sort_unstable_by_key(|func| func.start);
    found.dedup_by_key(|func| func.start);
+   let least = found.iter().map(Func::size).min();
+   found.retain(|func| Some(func.size()) == least);
    let func = one("published channel column width", &found)?;
    let mut edges = Vec::new();
    for site in func.flat_call_sites() {
