@@ -654,8 +654,9 @@ fn entry_copy(steps: &[Step], head: &Head) -> Found<Copy> {
 
 /// The case drawing a tile: the tile's index reloaded from the copy,
 /// multiplied by the tiles' size, and the tiles' pointer and count read from
-/// `Rail`. Returns the index's place in the entry, the tiles' field, their
-/// size and the reload's step.
+/// `Rail`. 2.0.101652 multiplies with `lea` and `shl` in place of `imul`.
+/// Returns the index's place in the entry, the tiles' field, their size and the
+/// reload's step.
 fn tile_case(
    ix: &Index<'_>,
    steps: &[Step],
@@ -687,12 +688,19 @@ fn tile_case(
             || (at + 1 + TILE_REACH).min(steps.len()),
             |end| at + 1 + end,
          );
-      let stride = steps[at + 1..end].iter().find_map(|step| {
-         match step.op {
-            Op::Imm { value, .. } if value >= 16 && value % 8 == 0 => Some(value),
-            _ => imul_imm(ix, step),
-         }
-      });
+      let stride = steps[at + 1..end]
+         .iter()
+         .find_map(|step| {
+            match step.op {
+               Op::Imm { value, .. } if value >= 16 && value % 8 == 0 => Some(value),
+               _ => imul_imm(ix, step),
+            }
+         })
+         .or_else(|| {
+            steps[at + 1..end]
+               .windows(2)
+               .find_map(|pair| lea_shl(ix, &pair[0], &pair[1]))
+         });
       let fields = (at + 1..end)
          .flat_map(|read| {
             memory(ix, &steps[read])
@@ -975,6 +983,35 @@ fn imul_imm(ix: &Index<'_>, step: &Step) -> Option<u64> {
             | OpKind::Immediate32to64
       ))
    .then(|| insn.immediate(2))
+}
+
+/// What an x86 `lea r, [x + x * scale]` and the `shl r, imm` after it
+/// multiply `x` by together.
+fn lea_shl(ix: &Index<'_>, lea: &Step, shl: &Step) -> Option<u64> {
+   use iced_x86::{
+      Decoder,
+      DecoderOptions,
+      Mnemonic,
+      OpKind,
+   };
+   if !matches!(lea.native, Native::X86(Mnemonic::Lea))
+      || !matches!(shl.native, Native::X86(Mnemonic::Shl))
+   {
+      return None;
+   }
+   let decode = |step: &Step| {
+      let code = ix.image.read(step.at, usize::from(step.len))?;
+      Some(Decoder::with_ip(64, code, step.at as u64, DecoderOptions::NONE).decode())
+   };
+   let (lea, shl) = (decode(lea)?, decode(shl)?);
+   let scaled = lea.memory_base() == lea.memory_index()
+      && lea.memory_base() != iced_x86::Register::None
+      && lea.memory_displacement64() == 0;
+   let shifted = shl.op0_kind() == OpKind::Register
+      && shl.op0_register() == lea.op0_register()
+      && shl.op1_kind() == OpKind::Immediate8;
+   (scaled && shifted)
+      .then(|| u64::from(lea.memory_index_scale() + 1).checked_shl(shl.immediate8().into()))?
 }
 
 /// Where a method of a `ListState` keeps its `RefCell`'s borrow count,
