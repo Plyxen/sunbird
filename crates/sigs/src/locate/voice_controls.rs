@@ -4,9 +4,11 @@
 //! Each starts its op a few single-caller steps below the buttons. Walking up
 //! from the op's type name, mute and deafen end at the first function not
 //! called from exactly one place: click listeners call it, or on Windows only
-//! a table of function pointers holds it. Leaving ends below the small
-//! function passing the `"leave voice"` label, its only caller. Mute and deafen
-//! take `(source: u8, cx: &mut App)`, leaving `(cx, label: *const u8, len)`.
+//! a table of function pointers holds it. Leaving ends below the functions
+//! passing the `"leave voice"` label, its only callers: one small function on
+//! builds through 2.0.101321, every place that leaves voice from 2.0.101652
+//! on. Mute and deafen take `(source: u8, cx: &mut App)`, leaving
+//! `(cx, label: *const u8, len)`.
 
 use crate::{
    Found,
@@ -73,20 +75,17 @@ fn toggle(ix: &Index<'_>, op: &[u8]) -> Found<usize> {
    }
 }
 
-/// The leave entry, whose only caller passes the `"leave voice"` label.
+/// The leave entry, whose callers all pass the `"leave voice"` label.
 fn leave(ix: &Index<'_>) -> Found<usize> {
    let labelled = ix.literal(LEAVE_LABEL.as_bytes());
    let is_label = |func: &Func<'_>| labelled.iter().any(|label| label.start == func.start);
    let func = walk(ix, LEAVE_OP, is_label)?;
-   if func
-      .callers()
-      .one("the leave-voice entry's caller")
-      .is_ok_and(|caller| is_label(&caller))
-   {
+   let callers = func.callers();
+   if !callers.is_empty() && callers.iter().all(is_label) {
       Ok(func.start)
    } else {
       Err(format!(
-         "leave voice {:#x} is not called only by the label's function",
+         "leave voice {:#x} is not called only by the label's functions",
          func.start
       ))
    }

@@ -4,22 +4,21 @@ S=target/release/sigscan
 NEW=app/2.0.101652/files/Discord.exe
 OLD=app/2.0.101321/files/Discord.exe
 p() { echo "##### $*"; "$@" 2>&1 | head -n "${LIM:-60}"; }
-echo "##### CHECK OLD"; cut -c1-400 out/2.0.101321.check
-echo "##### CHECK NEW"; cut -c1-400 out/2.0.101652.check
-# voice controls
-p $S $NEW strings "leave voice"
-p $S $OLD strings "leave voice"
-p $S $NEW refs 145b0b32c
-p $S $OLD refs 14552fb90
-LIM=120 p $S $NEW explain 145b0b32c
-LIM=120 p $S $OLD explain 14552fb90
-# user settings
-p $S $NEW source ops/settings.rs
-p $S $OLD source ops/settings.rs
-LIM=30 p $S $NEW explain 14c669c00
-LIM=30 p $S $OLD explain 14b7001f0
+echo "##### voice lines"; grep -h "voice controls" out/*.check | cut -c1-300
+# user settings: is the setter still attributed to ops/settings.rs?
+echo "##### NEW source grep"; $S $NEW source ops/settings.rs 2>&1 | cut -c1-60 | grep -n "14c669\|14c66f" 
+echo "##### OLD source grep"; $S $OLD source ops/settings.rs 2>&1 | cut -c1-60 | grep -n "14b7001\|14b7000\|14b70b3"
+echo "##### NEW source count"; $S $NEW source ops/settings.rs 2>&1 | wc -l
+echo "##### OLD source count"; $S $OLD source ops/settings.rs 2>&1 | wc -l
+echo "##### NEW setter loads .rs"; $S $NEW explain 14c669c00 2>&1 | grep -n "\.rs\|calls " | head -80
+echo "##### OLD setter loads .rs"; $S $OLD explain 14b7001f0 2>&1 | grep -n "\.rs\|calls " | head -80
+p $S $NEW strings "ops/settings.rs"
+p $S $OLD strings "ops/settings.rs"
 # guild icon
-p $S $NEW strings "discord_desktop_base::features_ui::guild_icon::GuildIcon"
-p $S $OLD strings "discord_desktop_base::features_ui::guild_icon::GuildIcon"
-p $S $NEW source view-rules/src/guild_acronym.rs
-p $S $OLD source view-rules/src/guild_acronym.rs
+LIM=40 p $S $NEW explain 14e27f3aa
+LIM=40 p $S $NEW explain 14e27f8b8
+LIM=40 p $S $OLD explain 14e337343
+LIM=60 p $S $NEW explain 14906f80d
+LIM=60 p $S $OLD explain 1484bc317
+LIM=40 p $S $NEW explain 148d851d8
+LIM=40 p $S $OLD explain 148227530
