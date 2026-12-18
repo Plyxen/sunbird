@@ -85,7 +85,11 @@ pub fn guild_icon(ix: &Index<'_>) -> Found<GuildIcon> {
    let steps = into_any.flat_steps();
    let mut from_icon = Vec::with_capacity(steps.len());
    flow::follow(ix.isa, &steps, icon, |step, holds| {
-      from_icon.push(holds(if rep_movs(ix, step).is_some() { RSI } else { src }));
+      from_icon.push(holds(if rep_movs(ix, step).is_some() {
+         RSI
+      } else {
+         src
+      }));
    });
    let size = only(
       copies(ix, &steps, &regs_of(ix, &steps))

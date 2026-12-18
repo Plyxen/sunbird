@@ -654,8 +654,9 @@ fn entry_copy(steps: &[Step], head: &Head) -> Found<Copy> {
 
 /// The case drawing a tile: the tile's index reloaded from the copy,
 /// multiplied by the tiles' size, and the tiles' pointer and count read from
-/// `Rail`. 2.0.101652 multiplies with `lea` and `shl` in place of `imul`. Returns the index's place in the entry, the tiles' field, their
-/// size and the reload's step.
+/// `Rail`. 2.0.101652 multiplies with `lea` and `shl` in place of `imul`.
+/// Returns the index's place in the entry, the tiles' field, their size and the
+/// reload's step.
 fn tile_case(
    ix: &Index<'_>,
    steps: &[Step],
