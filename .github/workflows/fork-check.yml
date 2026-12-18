@@ -52,6 +52,9 @@ jobs:
           target/release/sigscan app/2.0.101652/files/Discord.exe explain misses out/2.0.101652.check --old app/2.0.101321/files/Discord.exe out/2.0.101321.check > out/explain.txt 2>&1 || true
           wc -c out/explain.txt
           head -c 100000 out/explain.txt
+      - name: probe
+        if: always()
+        run: sh probe.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
