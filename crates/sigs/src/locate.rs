@@ -475,19 +475,31 @@ pub(crate) struct Copied {
 /// to `rdi`.
 #[cfg(desktop_locators)]
 pub(crate) fn rep_movsb(ix: &Index<'_>, step: &Step) -> bool {
-   matches!(step.native, Native::X86(iced_x86::Mnemonic::Movsb))
-      && ix
-         .image
-         .read(step.at, usize::from(step.len))
-         .is_some_and(|code| {
-            iced_x86::Decoder::new(64, code, iced_x86::DecoderOptions::NONE)
-               .decode()
-               .has_rep_prefix()
-         })
+   rep_movs(ix, step) == Some(1)
 }
 
-/// Every copy of a constant length: x86 `rep movsb` (into `rdi`, `rcx`
-/// bytes), or `memcpy(dest, src, len)` through a call, a tail jump or an
+/// The bytes an x86 `rep movs` moves at a time, copying `rcx` such units from
+/// `rsi` to `rdi`: 1 for `movsb`, 8 for the `movsq` 2.0.101652 copies whole
+/// words with.
+#[cfg(desktop_locators)]
+pub(crate) fn rep_movs(ix: &Index<'_>, step: &Step) -> Option<usize> {
+   use iced_x86::Mnemonic;
+   let unit = match step.native {
+      Native::X86(Mnemonic::Movsb) => 1,
+      Native::X86(Mnemonic::Movsw) => 2,
+      Native::X86(Mnemonic::Movsd) => 4,
+      Native::X86(Mnemonic::Movsq) => 8,
+      _ => return None,
+   };
+   let code = ix.image.read(step.at, usize::from(step.len))?;
+   iced_x86::Decoder::new(64, code, iced_x86::DecoderOptions::NONE)
+      .decode()
+      .has_rep_prefix()
+      .then_some(unit)
+}
+
+/// Every copy of a constant length: x86 `rep movs` (into `rdi`, `rcx`
+/// units), or `memcpy(dest, src, len)` through a call, a tail jump or an
 /// arm64 `br` veneer.
 #[cfg(desktop_locators)]
 pub(crate) fn copies(ix: &Index<'_>, steps: &[Step], regs: &[Regs]) -> Vec<Copied> {
@@ -510,20 +522,23 @@ pub(crate) fn copies(ix: &Index<'_>, steps: &[Step], regs: &[Regs]) -> Vec<Copie
          {
             return None;
          }
-         let (to, from, bytes) = match step.native {
-            _ if rep_movsb(ix, step) => (RDI, RSI, RCX),
+         let moved = rep_movs(ix, step);
+         let (to, from, count) = match step.native {
+            _ if moved.is_some() => (RDI, RSI, RCX),
             Native::Arm64(Insn::Br { .. }) => (dest, src, len),
             _ if flow::calls(step) || matches!(step.op, Op::Jump(_)) => (dest, src, len),
             _ => return None,
          };
-         let Val::Imm(bytes) = regs[at][usize::from(bytes)] else {
+         let Val::Imm(count) = regs[at][usize::from(count)] else {
             return None;
          };
          Some(Copied {
             step: at,
             dest: regs[at][usize::from(to)],
             src:  regs[at][usize::from(from)],
-            len:  usize::try_from(bytes).ok()?,
+            len:  usize::try_from(count)
+               .ok()?
+               .checked_mul(moved.unwrap_or(1))?,
          })
       })
       .collect()
