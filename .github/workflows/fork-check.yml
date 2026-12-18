@@ -130,7 +130,12 @@ jobs:
       - name: rustfmt
         run: |
           rustup toolchain install nightly --profile minimal --component rustfmt --no-self-update
-          rustfmt +nightly --check --edition 2024 crates/sigs/src/locate.rs crates/sigs/src/locate/voice_controls.rs crates/sigs/src/locate/settings.rs crates/sigs/src/locate/guild_icon.rs crates/sigs/src/locate/rail.rs crates/sigs/src/locate/channel.rs 2>&1 | head -150 || true
+          for f in locate.rs locate/voice_controls.rs locate/settings.rs locate/guild_icon.rs locate/rail.rs locate/channel.rs; do
+            echo "== $f"
+            rustfmt +nightly --check --config skip_children=true "crates/sigs/src/$f" > fmt.txt 2>&1 || true
+            grep -c '^Diff in' fmt.txt || true
+            grep -n -A28 -E 'rep_movs|lea_shl|least|SOURCES|is_label|file.iter|moved|leave voice|101652' fmt.txt | head -120 || true
+          done
       - name: clippy
         if: always()
         run: |
