@@ -163,7 +163,7 @@ pub fn member_row(ix: &Index<'_>) -> Found<MemberRow> {
    crate::locate::one_decoded("member row", loaders(ix, &anchors), |func| {
       member_row_in(ix, func, &anchors, env_arg, id_arg)
    })
-   .or_else(|err| name_builder(ix, &anchors).map_err(|builder| format!("{err}; DEBUG builder: {builder}")))
+   .or_else(|err| name_builder(ix, &anchors).map_err(|_| err))
 }
 
 /// Locates [`MemberName::Builder`]: each row loads its user id from a frame
