@@ -1612,18 +1612,19 @@ pub fn optimistic_delete_of<'ix>(ix: &'ix Index<'ix>) -> Found<OptimisticDelete>
 }
 
 /// Discord's generic user-setting setter, `fn(sret, client, key, key_len, value)` in
-/// `ops/settings.rs`.
+/// `ops/settings.rs`, or in `ops/settings/edits.rs` from 2.0.101652 on.
 ///
-/// It is the `ops/settings.rs` function with several callers that calls one helper
+/// It is the function there with several callers that calls one helper
 /// dozens of times: each dotted-key branch validates its value and calls the same
 /// apply helper. The result is an 0x80-byte `Result` whose error enum leaves
 /// `0xFFFFFFFF` as the niche encoding of `Ok(())`.
 pub fn user_settings_set(ix: &Index<'_>) -> Found<usize> {
    const CALLERS: usize = 4;
    const REPEATS: usize = 50;
+   const SOURCES: [&str; 2] = ["ops/settings.rs", "ops/settings/edits.rs"];
 
    let mut found = Vec::new();
-   for func in ix.source("ops/settings.rs") {
+   for func in SOURCES.iter().flat_map(|file| ix.source(file)) {
       if func.callers().len() < CALLERS {
          continue;
       }

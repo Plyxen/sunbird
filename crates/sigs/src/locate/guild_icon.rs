@@ -46,12 +46,14 @@ pub fn guild_icon(ix: &Index<'_>) -> Found<GuildIcon> {
       .literal(TYPE_NAME)
       .filter(|func| func.callers().len() > 1)
       .one("the GuildIcon into_any_element")?;
-   // `guild_acronym(out, name, len)`, the most called function calling into
-   // the file.
-   let acronym = ix
-      .source(ACRONYM_SOURCE)
-      .callers()
+   // `guild_acronym(out, name, len)`, the most called function in the file or
+   // calling into it: builds through 2.0.101321 keep the file's panics in a
+   // helper it calls, and 2.0.101652 inlines that helper.
+   let file = ix.source(ACRONYM_SOURCE);
+   let callers = file.callers();
+   let acronym = callers
       .iter()
+      .chain(file.iter())
       .max_by_key(|func| func.callers().len())
       .map(|func| func.start)
       .ok_or("nothing calls into guild_acronym.rs")?;
