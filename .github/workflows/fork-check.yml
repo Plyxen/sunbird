@@ -1,0 +1,59 @@
+# Temporary, on the fork's ci-101652 branch only: runs every locator on the
+# pinned Windows build and on 2.0.101652. Not part of any pull request.
+name: fork check
+on:
+  push:
+    branches: [ci-101652]
+permissions:
+  contents: read
+jobs:
+  locators:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            distro
+          key: sigscan-v1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: sigscan-v1-
+      - name: build sigscan
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustc +stable --version
+          cargo +stable build --locked --release -p sigscan
+      - name: fetch builds
+        run: |
+          mkdir -p distro
+          for v in 2.0.101321 2.0.101652; do
+            mkdir -p "app/$v"
+            [ -f "distro/$v.distro" ] || curl -fsSL --proto =https --retry 3 -o "distro/$v.distro" "https://stable.dl2.discordapp.net/distro/phoenix/stable/win/x64/$v/full.distro"
+            sha256sum "distro/$v.distro"
+            brotli -dc "distro/$v.distro" | tar -x -C "app/$v" files
+            cat "app/$v/files/discord-packaging.json" || true
+            ls "app/$v/files" | head -40
+          done
+      - name: check
+        run: |
+          mkdir -p out
+          for v in 2.0.101321 2.0.101652; do
+            echo "::group::check $v"
+            target/release/sigscan "app/$v/files/Discord.exe" check > "out/$v.check" 2>&1 && echo "$v: all ok" || echo "$v: misses"
+            grep -c '^ok ' "out/$v.check" || true
+            grep -v '^ok ' "out/$v.check" | head -200
+            echo "::endgroup::"
+          done
+      - name: explain misses
+        run: |
+          target/release/sigscan app/2.0.101652/files/Discord.exe explain misses out/2.0.101652.check --old app/2.0.101321/files/Discord.exe out/2.0.101321.check > out/explain.txt 2>&1 || true
+          wc -c out/explain.txt
+          head -c 100000 out/explain.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: out
+          path: out
