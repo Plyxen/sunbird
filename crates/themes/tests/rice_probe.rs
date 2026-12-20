@@ -52,5 +52,8 @@ fn rice_probe() {
       let was = from_rgba(stock[at][index]);
       let mark = if now == was { "=" } else { ">" };
       println!("RICE slot {} {} {} {}", slot.name, was.to_hex(), mark, now.to_hex());
+      if was.a == u8::MAX && now.a != u8::MAX {
+         println!("RICE thin {} {} {}", slot.name, was.to_hex(), now.to_hex());
+      }
    }
 }
