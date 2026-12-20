@@ -1917,6 +1917,11 @@ declare namespace Phoenix {
     /// may not load pictures from the URL's host. Desktop only, absent on runtimes from before it,
     /// and a no-op where the folder grid could not be hooked.
     setFolderIcon?(folderId: string, url: string): Remover;
+    /// Shows a collapsed server folder with no picture as the folder glyph an open one shows, in
+    /// the folder's colour, in place of its servers' icons, until the returned function runs. A
+    /// folder with a picture from `setFolderIcon` keeps it. Desktop only, absent on runtimes from
+    /// before it, and a no-op where the folder tile could not be hooked.
+    plainFolderIcons?(): Remover;
     /// A row in the message long-press menu, above Delete. The menu closes on press.
     addMessageAction(options: {
       label: string;
