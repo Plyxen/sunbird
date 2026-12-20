@@ -11,6 +11,10 @@ use std::{
    sync::{
       Mutex,
       PoisonError,
+      atomic::{
+         AtomicBool,
+         Ordering,
+      },
    },
 };
 
@@ -27,6 +31,11 @@ const SHADER_PLUGIN: &str = "shader-background";
 /// Why no shader draws, each shown once a run.
 static SHOWN: Mutex<BTreeSet<Reason>> = Mutex::new(BTreeSet::new());
 
+/// Whether every plugin has loaded. Until then the plugin list can lack
+/// plugins that are still to load (`shader-background` is a wasm one, loaded
+/// after the JS plugins, so a theme they apply sees no such plugin yet).
+static LOADED: AtomicBool = AtomicBool::new(false);
+
 /// Whether a native library draws behind the window, so translucent
 /// surfaces have something opaque under them.
 pub fn drawn() -> bool {
@@ -38,6 +47,13 @@ pub fn drawn() -> bool {
 pub fn changed() {
    crate::mana_theme::backdrop_changed();
    check();
+}
+
+/// Once every plugin has loaded: checks now, so a reason that was only
+/// waiting for the plugin list is still told.
+pub fn started() {
+   LOADED.store(true, Ordering::Release);
+   check_soon();
 }
 
 /// [`check`] on a thread of its own, for callers that hold Discord's UI
@@ -90,9 +106,13 @@ fn reason() -> Option<Reason> {
    let plugin = phoenix_runtime::plugins()
       .into_iter()
       .find(|plugin| plugin.name == SHADER_PLUGIN);
-   let Some(plugin) = plugin.filter(|plugin| plugin.state.is_on()) else {
-      return Some(Reason::PluginOff);
+   let Some(plugin) = plugin else {
+      // Before every plugin is in, a missing wasm plugin is not off.
+      return LOADED.load(Ordering::Acquire).then_some(Reason::PluginOff);
    };
+   if !plugin.state.is_on() {
+      return Some(Reason::PluginOff);
+   }
    if native::declined(SHADER_PLUGIN) {
       return Some(Reason::Declined);
    }
