@@ -18,6 +18,7 @@ members  = [
   "dearrow",
   "desktop-themes",
   "disable-call-idle",
+  "discord-quests",
   "double-click-voice-channel",
   "emoji-spam",
   "example",
