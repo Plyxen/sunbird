@@ -1068,8 +1068,21 @@ pub struct ItemSubmenu {
 #[cfg(desktop_locators)]
 pub const ITEM_DANGER: u8 = 2;
 
-/// The person, channel and server menus. Each is hooked on its own, since
-/// 101056 rebuilt the server menu on items of another type.
+/// The folder menu, which builds the server menu's items.
+#[cfg(desktop_locators)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct FolderMenu {
+   /// Hands its `Vec` of items back to its caller, as the message menu does,
+   /// so a row can be pushed once it has run.
+   pub build:  usize,
+   /// Which argument after the return slot holds the folder's id.
+   pub id_arg: usize,
+   /// The server menu's, with this menu's own click handler.
+   pub items:  ItemMenu,
+}
+
+/// The person, channel, server and folder menus. Each is hooked on its own,
+/// since 101056 rebuilt the server menu on items of another type.
 #[cfg(desktop_locators)]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TargetMenus {
@@ -1077,6 +1090,9 @@ pub struct TargetMenus {
    pub channel:  Found<TargetMenu>,
    pub group_dm: Found<TargetMenu>,
    pub guild:    Found<TargetMenu>,
+   /// `None` on a build from before the folder menu was rebuilt on the
+   /// server menu's items, where it gets no rows.
+   pub folder:   Found<Option<FolderMenu>>,
 }
 
 /// The menu under a server's name, over the channel list. Discord keeps its
@@ -1369,6 +1385,11 @@ pub fn target_menus(ix: &Index<'_>, item_size: usize) -> Found<TargetMenus> {
          Err(err) => item_menu(ix, build).map_err(|other| format!("{what} menu: {err}; {other}")),
       }
    };
+   let guild = menu("server", &[
+      b"GUILD_SERVER_LOCKDOWN_CONTEXT_MENU_LOCK",
+      b"MOVE_TO_MENU",
+      b"REPORT_SERVER_NO_NAME",
+   ]);
    let menus = TargetMenus {
       user:     menu("user", &[b"GuildUserContextMenu", b"DMUserContextMenu"]),
       channel:  menu("channel", &[
@@ -1377,18 +1398,89 @@ pub fn target_menus(ix: &Index<'_>, item_size: usize) -> Found<TargetMenus> {
          b"COPY_ID_CHANNEL",
       ]),
       group_dm: menu("group dm", &[b"EDIT_GDM", b"LEAVE_GROUP_DM", b"COPY_ID_CHANNEL"]),
-      guild:    menu("server", &[
-         b"GUILD_SERVER_LOCKDOWN_CONTEXT_MENU_LOCK",
-         b"MOVE_TO_MENU",
-         b"REPORT_SERVER_NO_NAME",
-      ]),
+      folder:   folder_menu(ix, &guild),
+      guild,
    };
-   match (&menus.user, &menus.channel, &menus.group_dm, &menus.guild) {
-      (Err(user), Err(channel), Err(group_dm), Err(guild)) => {
-         Err(format!("{user}; {channel}; {group_dm}; {guild}"))
+   match (&menus.user, &menus.channel, &menus.group_dm, &menus.guild, &menus.folder) {
+      (Err(user), Err(channel), Err(group_dm), Err(guild), Err(folder)) => {
+         Err(format!("{user}; {channel}; {group_dm}; {guild}; {folder}"))
       },
       _ => Ok(menus),
    }
+}
+
+/// The folder menu, found by the ids of Discord's own rows like the others.
+/// It builds its rows with the server menu's item constructor and returns
+/// them to its caller.
+#[cfg(desktop_locators)]
+fn folder_menu(ix: &Index<'_>, guild: &Found<TargetMenu>) -> Found<Option<FolderMenu>> {
+   const ROW: &[u8] = b"folder-settings";
+   let build = builder_of(ix, "folder", &[
+      b"SERVER_FOLDER_MARK_AS_READ",
+      b"SERVER_FOLDER_SETTINGS",
+      b"DELETE_FOLDER",
+   ])?;
+   let func = ix.func(build)?;
+   let flat = func.flat_steps();
+   // Through 101321 the builder gives its rows no ids.
+   let named = flat.iter().any(|step| {
+      matches!(step.op, Op::Addr { target, .. } if ix.image.read(target, ROW.len()) == Some(ROW))
+   });
+   if !named {
+      return Ok(None);
+   }
+   let items = guild
+      .as_ref()
+      .ok()
+      .and_then(|menu| menu.items)
+      .ok_or("the folder menu builds the server menu's items, which were not found")?;
+   crate::locate::hookable(ix, build)?;
+   if crate::locate::stack_arity(ix, &func).is_some_and(|args| args > 8) {
+      return Err("the folder menu takes more than eight arguments".to_owned());
+   }
+   if item_new(ix, &flat, ROW)? != items.new {
+      return Err("the folder menu builds items of another type".to_owned());
+   }
+   // Where each argument is first spilled. The id is spilled first, for the
+   // store lookup that opens the builder; what follows it on Linux and macOS
+   // is the context, kept for the rows' handlers.
+   let spills = (0..3)
+      .filter_map(|arg| {
+         let mut first = None;
+         let mut at = 0_usize;
+         flow::follow(ix.isa, &flat, ix.isa.slot_arg(arg)?, |step, holds| {
+            let spilled = match step.op {
+               Op::Store {
+                  value: Value::Reg(value),
+                  size: 8,
+                  ..
+               } => holds(value),
+               Op::StorePair {
+                  values, size: 8, ..
+               } => values.iter().any(|&value| holds(value)),
+               _ => false,
+            };
+            if spilled && first.is_none() {
+               first = Some(at);
+            }
+            at += 1;
+         });
+         first.map(|at| (at, arg))
+      })
+      .min();
+   let Some((_, id_arg)) = spills else {
+      return Err("the folder menu spills none of its arguments".to_owned());
+   };
+   let (select, action_tag) = item_select(ix, &func)?;
+   Ok(Some(FolderMenu {
+      build,
+      id_arg,
+      items: ItemMenu {
+         select,
+         action_tag,
+         ..items
+      },
+   }))
 }
 
 /// Linux arm64 2498 loads the channel menu's row ids in helpers reached
