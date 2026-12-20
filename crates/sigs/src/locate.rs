@@ -1044,6 +1044,7 @@ pub const LOCATORS: &[Locator] = &[
          ] {
             menu.as_ref().map_err(|err| format!("{what} menu: {err}"))?;
          }
+         menus.folder.as_ref().map_err(|err| format!("folder menu: {err}"))?;
          Ok(format!("{menus:x?}"))
       },
    },
