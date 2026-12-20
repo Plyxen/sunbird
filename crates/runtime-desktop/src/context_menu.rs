@@ -1003,7 +1003,7 @@ unsafe extern "C" fn folder_detour(
 }
 
 /// Hooks the handler `items`' rows get their clicks from, once per handler:
-/// ShadowHook refuses a second hook on one address.
+/// `ShadowHook` refuses a second hook on one address.
 fn hook_select(image: &Image<'static>, items: &ItemMenu) -> bool {
    if SELECT_ORIG
       .iter()

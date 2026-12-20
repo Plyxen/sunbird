@@ -1330,29 +1330,35 @@ fn folder_menu(ix: &Index<'_>, guild: &Found<TargetMenu>) -> Found<FolderMenu> {
    if item_new(ix, &flat, b"folder-settings")? != items.new {
       return Err("the folder menu builds items of another type".to_owned());
    }
-   let spilled = (0..3)
-      .filter(|&arg| {
-         let mut spilled = false;
-         if let Some(reg) = ix.isa.slot_arg(arg) {
-            flow::follow(ix.isa, &flat, reg, |step, holds| {
-               spilled |= match step.op {
-                  Op::Store {
-                     value: Value::Reg(value),
-                     size: 8,
-                     ..
-                  } => holds(value),
-                  Op::StorePair {
-                     values, size: 8, ..
-                  } => values.iter().any(|&value| holds(value)),
-                  _ => false,
-               };
-            });
-         }
-         spilled
+   // Where each argument is first spilled. The id is spilled first, for the
+   // store lookup that opens the builder; what follows it on Linux and macOS
+   // is the context, kept for the rows' handlers.
+   let spills = (0..3)
+      .filter_map(|arg| {
+         let mut first = None;
+         let mut at = 0_usize;
+         flow::follow(ix.isa, &flat, ix.isa.slot_arg(arg)?, |step, holds| {
+            let spilled = match step.op {
+               Op::Store {
+                  value: Value::Reg(value),
+                  size: 8,
+                  ..
+               } => holds(value),
+               Op::StorePair {
+                  values, size: 8, ..
+               } => values.iter().any(|&value| holds(value)),
+               _ => false,
+            };
+            if spilled && first.is_none() {
+               first = Some(at);
+            }
+            at += 1;
+         });
+         first.map(|at| (at, arg))
       })
-      .collect::<Vec<usize>>();
-   let &[id_arg] = spilled.as_slice() else {
-      return Err(format!("the folder menu spills arguments {spilled:?}, not its id alone"));
+      .min();
+   let Some((_, id_arg)) = spills else {
+      return Err("the folder menu spills none of its arguments".to_owned());
    };
    let (select, action_tag) = item_select(ix, &func)?;
    Ok(FolderMenu {

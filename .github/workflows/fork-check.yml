@@ -28,6 +28,18 @@ jobs:
           grep -v '^ok ' out.txt | cut -c1-700
           echo "---- target context menus"
           grep -i 'target context menus' out.txt | cut -c1-1800
+      - name: probe
+        if: matrix.platform == 'windows-x86_64' || matrix.platform == 'linux-x86_64'
+        run: |
+          which=previous
+          exe=Discord.exe
+          if [ "${{ matrix.platform }}" = linux-x86_64 ]; then which=pin; exe=bin/discord-phoenix; fi
+          filter='.distros[$p]'
+          [ "$which" = previous ] && filter="$filter | .previous"
+          sha=$(jq -r --arg p "${{ matrix.platform }}" "$filter | .sha256" web/discord.json)
+          mkdir app
+          brotli -dc "$RUNNER_TEMP/distro/$sha.distro" | tar -x -C app files
+          sh probe.sh "app/files/$exe"
   lint:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -47,3 +59,6 @@ jobs:
         run: cargo +stable test --locked -p phoenix-runtime-desktop -p phoenix-sigs
       - name: the plugin harness still compiles
         run: cargo +stable check --locked -p plugin-harness
+      - name: what the rice paints on phones
+        if: matrix.os == 'ubuntu-latest'
+        run: RICE_THEME="$PWD/crates/themes/tests/fixtures/discord-rice.theme.css" cargo +stable test --locked -p phoenix-themes --test rice_probe -- --nocapture | grep '^RICE'
