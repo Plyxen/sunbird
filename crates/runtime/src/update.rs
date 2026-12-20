@@ -1031,6 +1031,25 @@ fn announce(update: &Update) {
 
 /// [`check`] on this thread, for callers with more to do once it answers.
 pub fn check_and_notify() {
+   check_and_notify_with(false);
+}
+
+/// Whether `update` is only newer plugins, with no new loader. Plugins
+/// update and reload while Discord runs, so these need no tap; a new loader
+/// still waits for one.
+const fn plugin_only(update: &Update) -> bool {
+   update.loader.is_none() && !update.plugins.is_empty()
+}
+
+/// [`check_and_notify`] for launchers that update plugins on their own.
+///
+/// An update of plugins alone is applied straight away (hot-reloading them);
+/// anything with a newer loader is still offered for the user to take.
+pub fn check_and_apply_plugins() {
+   check_and_notify_with(true);
+}
+
+fn check_and_notify_with(apply_plugins: bool) {
    let Ok(Some(update)) = query_logged() else {
       return;
    };
@@ -1042,7 +1061,13 @@ pub fn check_and_notify() {
          platform.notify(Notice::PluginsUpdated(&restored));
       }
    }
-   if let Some(update) = found() {
+   let Some(update) = found() else {
+      return;
+   };
+   if apply_plugins && plugin_only(&update) {
+      log::info!("updating plugins on launch: {:?}", update.plugins);
+      apply();
+   } else {
       announce(&update);
    }
 }
@@ -1936,6 +1961,20 @@ mod tests {
       assert!(verify_asset("a.sh", b"#!/bin/sh", crc, script).is_ok());
       assert!(verify_asset("a.sh", b"#!/bin/sh", crc ^ 1, script).is_err());
       assert!(verify_asset("a.sh", b"MZ", crc, script).is_err());
+   }
+
+   #[test]
+   fn updates_plugins_alone_without_a_loader() {
+      let plugins = Update {
+         plugins: vec!["permissions-viewer".to_owned()],
+         ..update(&[])
+      };
+      assert!(plugin_only(&plugins));
+      assert!(!plugin_only(&Update {
+         loader: Some("2026.12.20".to_owned()),
+         ..plugins
+      }));
+      assert!(!plugin_only(&update(&[])));
    }
 
    #[test]
