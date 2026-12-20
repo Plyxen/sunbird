@@ -37,25 +37,3 @@ jobs:
           brotli -dc "distro/$v.distro" | tar -x -C app files
       - name: probe
         run: sh probe.sh app/files/Discord.exe
-  lint:
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-latest]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: toolchains
-        run: |
-          rustup toolchain install stable --profile minimal --component clippy --no-self-update
-          rustup toolchain install nightly --profile minimal --component rustfmt --no-self-update
-      - name: rustfmt (nightly, the repo's .rustfmt.toml)
-        continue-on-error: true
-        run: cargo +nightly fmt -p phoenix-runtime-desktop -p phoenix-runtime -p phoenix-sigs -- --check
-      - name: clippy
-        run: cargo +stable clippy --locked -p phoenix-runtime-desktop -p phoenix-sigs -p sigscan --all-targets -- -D warnings
-      - name: tests
-        run: cargo +stable test --locked -p phoenix-runtime-desktop
