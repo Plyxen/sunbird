@@ -167,11 +167,11 @@ static MENU_SYMS: OnceLock<MenuSymbols> = OnceLock::new();
 
 /// Each detour's own original, stored right after the hook that made it: a
 /// detour without one has nowhere to send the call.
-static ROWS_ORIG: [OnceLock<MenuRowsFn>; 5] = [const { OnceLock::new() }; 5];
-static TARGET_ORIG: [OnceLock<BuildTargetFn>; 5] = [const { OnceLock::new() }; 5];
-static TARGET_ROWS_SLOT: [OnceLock<usize>; 5] = [const { OnceLock::new() }; 5];
+static ROWS_ORIG: [OnceLock<MenuRowsFn>; 4] = [const { OnceLock::new() }; 4];
+static TARGET_ORIG: [OnceLock<BuildTargetFn>; 4] = [const { OnceLock::new() }; 4];
+static TARGET_ROWS_SLOT: [OnceLock<usize>; 4] = [const { OnceLock::new() }; 4];
 /// Which argument after the return slot each builder takes its id in.
-static TARGET_ID_ARG: [OnceLock<usize>; 5] = [const { OnceLock::new() }; 5];
+static TARGET_ID_ARG: [OnceLock<usize>; 4] = [const { OnceLock::new() }; 4];
 /// The item type each rows step walks, when it isn't the message menu's.
 static ROWS_ITEMS: [OnceLock<ItemMenu>; 4] = [const { OnceLock::new() }; 4];
 /// Each click handler's address, its original and the tag its rows carry.
@@ -848,7 +848,6 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
       ("channel", &menus.channel),
       ("server", &menus.guild),
       ("group dm", &menus.group_dm),
-      ("folder", &menus.folder),
    ]
    .map(|(what, menu)| {
       menu
@@ -869,7 +868,6 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
       rows_detour::<1> as *const () as usize,
       rows_detour::<2> as *const () as usize,
       rows_detour::<3> as *const () as usize,
-      rows_detour::<4> as *const () as usize,
    ];
    let mut hooked_rows = Vec::with_capacity(unique.len());
    let items_of = |step: usize| {
@@ -909,7 +907,6 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
       target_detour::<1> as *const () as usize,
       target_detour::<2> as *const () as usize,
       target_detour::<3> as *const () as usize,
-      target_detour::<4> as *const () as usize,
    ];
    for (kind_idx, menu) in menus.into_iter().enumerate() {
       let Some((what, menu)) = menu else {
@@ -1060,8 +1057,7 @@ unsafe extern "C" fn target_detour<const KIND: usize>(
    let target = match KIND {
       0 => Target::User(id),
       1 | 3 => Target::Channel(id),
-      2 => Target::Guild(id),
-      _ => Target::Folder(id),
+      _ => Target::Guild(id),
    };
    let held = BUILDING.replace((active(target.kind()) > 0).then_some((rows_slot, target)));
    // SAFETY: forwards all arguments verbatim to the original builder.

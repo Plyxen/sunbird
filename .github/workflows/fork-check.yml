@@ -6,34 +6,44 @@ on:
 permissions:
   contents: read
 jobs:
-  probe:
+  pins:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [windows-x86_64, windows-aarch64, linux-x86_64, linux-aarch64, macos-aarch64, macos-x86_64]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-            distro
-          key: sigscan-probe-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
-          restore-keys: |
-            sigscan-probe-${{ hashFiles('Cargo.lock') }}-
-            sigscan-
       - name: build sigscan
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
-          cargo +stable build --locked --release -p sigscan
-      - name: fetch 2.0.101652 for windows
+          cargo +stable build --locked --release -p sigscan 2>&1 | tail -3
+      - name: check pins
         run: |
-          mkdir -p distro app
-          v=2.0.101652
-          [ -f "distro/$v.distro" ] || curl -fsSL --proto =https --retry 3 -o "distro/$v.distro" "https://stable.dl2.discordapp.net/distro/phoenix/stable/win/x64/$v/full.distro"
-          sha256sum "distro/$v.distro"
-          brotli -dc "distro/$v.distro" | tar -x -C app files
-      - name: probe
-        run: sh probe.sh app/files/Discord.exe
+          sh scripts/check-discord.sh "${{ matrix.platform }}" target/release/sigscan "$RUNNER_TEMP/distro" > out.txt 2>&1 && echo "all ok" || echo "MISSES"
+          grep -c '^ok ' out.txt || true
+          grep -v '^ok ' out.txt | cut -c1-700
+          echo "---- target context menus"
+          grep -i 'target context menus' out.txt | cut -c1-1800
+  lint:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: toolchain
+        run: rustup toolchain install stable --profile minimal --component clippy --no-self-update
+      - name: clippy
+        run: cargo +stable clippy --locked -p phoenix-runtime-desktop -p phoenix-runtime -p phoenix-sigs -p sigscan --all-targets -- -D warnings
+      - name: tests
+        run: cargo +stable test --locked -p phoenix-runtime-desktop -p phoenix-sigs
+      - name: the plugin harness still compiles
+        run: cargo +stable check --locked -p plugin-harness

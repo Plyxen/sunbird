@@ -3245,13 +3245,16 @@ fn set_folder_icon<'js>(
 
 /// Drops the folder pictures `plugin` set.
 pub fn unload_folder_icons(registry: &Desktop<'_>, plugin: &str) {
-   registry.folder_icons.borrow_mut().retain(|&(id, ref owner)| {
-      let held = owner == plugin;
-      if held {
-         folder_icons::remove(id);
-      }
-      !held
-   });
+   registry
+      .folder_icons
+      .borrow_mut()
+      .retain(|&(id, ref owner)| {
+         let held = owner == plugin;
+         if held {
+            folder_icons::remove(id);
+         }
+         !held
+      });
 }
 
 /// `phoenix.ui.addShortcut`: consumes a modified key while Discord is focused.
