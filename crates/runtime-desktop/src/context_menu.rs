@@ -936,9 +936,10 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
 
 /// Hooks the folder menu, whose builder hands its items back to its caller,
 /// so the plugin rows are pushed once it has run.
-fn install_folder_menu(image: &Image<'static>, menu: Result<&FolderMenu, &String>) {
+fn install_folder_menu(image: &Image<'static>, menu: Result<&Option<FolderMenu>, &String>) {
    let menu = match menu {
-      Ok(menu) => menu,
+      Ok(Some(menu)) => menu,
+      Ok(None) => return,
       Err(err) => {
          log::warn!("desktop context menu: no rows on the folder menu: {err}");
          return;

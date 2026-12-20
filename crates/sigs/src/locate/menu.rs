@@ -1060,7 +1060,9 @@ pub struct TargetMenus {
    pub channel:  Found<TargetMenu>,
    pub group_dm: Found<TargetMenu>,
    pub guild:    Found<TargetMenu>,
-   pub folder:   Found<FolderMenu>,
+   /// `None` on a build from before the folder menu was rebuilt on the
+   /// server menu's items, where it gets no rows.
+   pub folder:   Found<Option<FolderMenu>>,
 }
 
 /// The one builder that loads every one of `ids`, the ids Discord gives its
@@ -1310,24 +1312,32 @@ pub fn target_menus(ix: &Index<'_>, item_size: usize) -> Found<TargetMenus> {
 /// arguments it spills only the folder's id, for the store lookup that takes
 /// it by reference.
 #[cfg(desktop_locators)]
-fn folder_menu(ix: &Index<'_>, guild: &Found<TargetMenu>) -> Found<FolderMenu> {
-   let items = guild
-      .as_ref()
-      .ok()
-      .and_then(|menu| menu.items)
-      .ok_or("the folder menu builds the server menu's items, which were not found")?;
+fn folder_menu(ix: &Index<'_>, guild: &Found<TargetMenu>) -> Found<Option<FolderMenu>> {
+   const ROW: &[u8] = b"folder-settings";
    let build = builder_of(ix, "folder", &[
       b"SERVER_FOLDER_MARK_AS_READ",
       b"SERVER_FOLDER_SETTINGS",
       b"DELETE_FOLDER",
    ])?;
+   // Through 101321 the builder gives its rows no ids.
+   let named = ix.func(build)?.flat_steps().iter().any(|step| {
+      matches!(step.op, Op::Addr { target, .. } if ix.image.read(target, ROW.len()) == Some(ROW))
+   });
+   if !named {
+      return Ok(None);
+   }
+   let items = guild
+      .as_ref()
+      .ok()
+      .and_then(|menu| menu.items)
+      .ok_or("the folder menu builds the server menu's items, which were not found")?;
    crate::locate::hookable(ix, build)?;
    let func = ix.func(build)?;
    if crate::locate::stack_arity(ix, &func).is_some_and(|args| args > 8) {
       return Err("the folder menu takes more than eight arguments".to_owned());
    }
    let flat = func.flat_steps();
-   if item_new(ix, &flat, b"folder-settings")? != items.new {
+   if item_new(ix, &flat, ROW)? != items.new {
       return Err("the folder menu builds items of another type".to_owned());
    }
    // Where each argument is first spilled. The id is spilled first, for the
@@ -1361,7 +1371,7 @@ fn folder_menu(ix: &Index<'_>, guild: &Found<TargetMenu>) -> Found<FolderMenu> {
       return Err("the folder menu spills none of its arguments".to_owned());
    };
    let (select, action_tag) = item_select(ix, &func)?;
-   Ok(FolderMenu {
+   Ok(Some(FolderMenu {
       build,
       id_arg,
       items: ItemMenu {
@@ -1369,7 +1379,7 @@ fn folder_menu(ix: &Index<'_>, guild: &Found<TargetMenu>) -> Found<FolderMenu> {
          action_tag,
          ..items
       },
-   })
+   }))
 }
 
 /// Linux arm64 2498 loads the channel menu's row ids in helpers reached
