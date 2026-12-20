@@ -1038,8 +1038,8 @@ pub struct ItemMenu {
    pub action_tag: u64,
 }
 
-/// The person, channel and server menus. Each is hooked on its own, since
-/// 101056 rebuilt the server menu on items of another type.
+/// The person, channel, server and folder menus. Each is hooked on its own,
+/// since 101056 rebuilt the server menu on items of another type.
 #[cfg(desktop_locators)]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TargetMenus {
@@ -1047,6 +1047,7 @@ pub struct TargetMenus {
    pub channel:  Found<TargetMenu>,
    pub group_dm: Found<TargetMenu>,
    pub guild:    Found<TargetMenu>,
+   pub folder:   Found<TargetMenu>,
 }
 
 /// The one builder that loads every one of `ids`, the ids Discord gives its
@@ -1280,10 +1281,15 @@ pub fn target_menus(ix: &Index<'_>, item_size: usize) -> Found<TargetMenus> {
          b"MOVE_TO_MENU",
          b"REPORT_SERVER_NO_NAME",
       ]),
+      folder:   menu("folder", &[
+         b"SERVER_FOLDER_MARK_AS_READ",
+         b"SERVER_FOLDER_SETTINGS",
+         b"DELETE_FOLDER",
+      ]),
    };
-   match (&menus.user, &menus.channel, &menus.group_dm, &menus.guild) {
-      (Err(user), Err(channel), Err(group_dm), Err(guild)) => {
-         Err(format!("{user}; {channel}; {group_dm}; {guild}"))
+   match (&menus.user, &menus.channel, &menus.group_dm, &menus.guild, &menus.folder) {
+      (Err(user), Err(channel), Err(group_dm), Err(guild), Err(folder)) => {
+         Err(format!("{user}; {channel}; {group_dm}; {guild}; {folder}"))
       },
       _ => Ok(menus),
    }

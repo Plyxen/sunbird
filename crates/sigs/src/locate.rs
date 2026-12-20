@@ -991,6 +991,7 @@ pub const LOCATORS: &[Locator] = &[
             ("channel", &menus.channel),
             ("group dm", &menus.group_dm),
             ("server", &menus.guild),
+            ("folder", &menus.folder),
          ] {
             menu.as_ref().map_err(|err| format!("{what} menu: {err}"))?;
          }
