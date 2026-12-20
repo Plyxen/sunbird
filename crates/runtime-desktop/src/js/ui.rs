@@ -86,6 +86,7 @@ use crate::{
    counts::Count,
    double_click,
    emoji,
+   folder_icons,
    forward,
    gpui::BtnSize,
    holds::{
@@ -3198,6 +3199,61 @@ pub fn press_server_list_button(engine: &Engine, id: u64) {
    });
 }
 
+/// `phoenix.ui.setFolderIcon`: a picture in place of a collapsed server
+/// folder's grid of server icons. Where the grid was not hooked, it returns a
+/// handle that does nothing.
+fn set_folder_icon<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   folder: &str,
+   url: &str,
+) -> rquickjs::Result<Function<'js>> {
+   static NEXT_ICON: AtomicU64 = AtomicU64::new(1);
+
+   let folder = folder
+      .parse::<u64>()
+      .map_err(|_| Exception::throw_type(ctx, "setFolderIcon needs a folder id"))?;
+   if !web_image(ctx, plugin, url) {
+      return Err(Exception::throw_type(
+         ctx,
+         "setFolderIcon needs an http(s) picture this plugin may load",
+      ));
+   }
+   let id = NEXT_ICON.fetch_add(1, Ordering::Relaxed);
+   // The handle is whole before the picture shows, so a failure leaves none.
+   let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+      if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
+         registry
+            .folder_icons
+            .borrow_mut()
+            .retain(|&(held, _)| held != id);
+      }
+      folder_icons::remove(id);
+   })?;
+   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+      return noop_handle(ctx);
+   };
+   if !folder_icons::set(id, folder, url) {
+      return noop_handle(ctx);
+   }
+   registry
+      .folder_icons
+      .borrow_mut()
+      .push((id, plugin.to_owned()));
+   Ok(remove)
+}
+
+/// Drops the folder pictures `plugin` set.
+pub fn unload_folder_icons(registry: &Desktop<'_>, plugin: &str) {
+   registry.folder_icons.borrow_mut().retain(|&(id, ref owner)| {
+      let held = owner == plugin;
+      if held {
+         folder_icons::remove(id);
+      }
+      !held
+   });
+}
+
 /// `phoenix.ui.addShortcut`: consumes a modified key while Discord is focused.
 fn add_shortcut<'js>(
    ctx: &Ctx<'js>,
@@ -3661,6 +3717,16 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
       Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
          add_server_list_button(&ctx, &rail_owner, &options)
       })?,
+   )?;
+   let folder_owner = plugin.to_owned();
+   ui.set(
+      "setFolderIcon",
+      Function::new(
+         ctx.clone(),
+         move |ctx: Ctx<'js>, folder: String, url: String| {
+            set_folder_icon(&ctx, &folder_owner, &folder, &url)
+         },
+      )?,
    )?;
 
    let action_owner = plugin.to_owned();

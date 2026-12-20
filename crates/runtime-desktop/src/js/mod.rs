@@ -141,6 +141,8 @@ pub struct Desktop<'js> {
    pub composer_buttons: RefCell<Vec<(u64, String, Function<'js>)>>,
    /// `phoenix.ui.addServerListButton` presses by id and plugin.
    pub rail_buttons:     RefCell<Vec<(u64, String, Function<'js>)>>,
+   /// `phoenix.ui.setFolderIcon` pictures by id and plugin.
+   pub folder_icons:     RefCell<Vec<(u64, String)>>,
    /// `phoenix.ui.addShortcut` handlers by id and plugin.
    pub shortcuts:        RefCell<Vec<(u64, String, Shortcut, Function<'js>)>>,
    /// `phoenix.ui.addUserPanel` panels by id and plugin.
@@ -279,6 +281,7 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
 
    ui::unload_composer_buttons(&registry, name);
    ui::unload_rail_buttons(&registry, name);
+   ui::unload_folder_icons(&registry, name);
 
    registry
       .shortcuts
