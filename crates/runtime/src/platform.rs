@@ -838,6 +838,8 @@ pub enum MenuTarget {
    Channel,
    /// A server in the server list.
    Guild,
+   /// A server folder in the server list.
+   Folder,
 }
 
 /// A wasm plugin's row in a context menu.
