@@ -1308,9 +1308,8 @@ pub fn target_menus(ix: &Index<'_>, item_size: usize) -> Found<TargetMenus> {
 }
 
 /// The folder menu, found by the ids of Discord's own rows like the others.
-/// It builds its rows with the server menu's item constructor, and of its
-/// arguments it spills only the folder's id, for the store lookup that takes
-/// it by reference.
+/// It builds its rows with the server menu's item constructor and returns
+/// them to its caller.
 #[cfg(desktop_locators)]
 fn folder_menu(ix: &Index<'_>, guild: &Found<TargetMenu>) -> Found<Option<FolderMenu>> {
    const ROW: &[u8] = b"folder-settings";
@@ -1319,8 +1318,10 @@ fn folder_menu(ix: &Index<'_>, guild: &Found<TargetMenu>) -> Found<Option<Folder
       b"SERVER_FOLDER_SETTINGS",
       b"DELETE_FOLDER",
    ])?;
+   let func = ix.func(build)?;
+   let flat = func.flat_steps();
    // Through 101321 the builder gives its rows no ids.
-   let named = ix.func(build)?.flat_steps().iter().any(|step| {
+   let named = flat.iter().any(|step| {
       matches!(step.op, Op::Addr { target, .. } if ix.image.read(target, ROW.len()) == Some(ROW))
    });
    if !named {
@@ -1332,11 +1333,9 @@ fn folder_menu(ix: &Index<'_>, guild: &Found<TargetMenu>) -> Found<Option<Folder
       .and_then(|menu| menu.items)
       .ok_or("the folder menu builds the server menu's items, which were not found")?;
    crate::locate::hookable(ix, build)?;
-   let func = ix.func(build)?;
    if crate::locate::stack_arity(ix, &func).is_some_and(|args| args > 8) {
       return Err("the folder menu takes more than eight arguments".to_owned());
    }
-   let flat = func.flat_steps();
    if item_new(ix, &flat, ROW)? != items.new {
       return Err("the folder menu builds items of another type".to_owned());
    }

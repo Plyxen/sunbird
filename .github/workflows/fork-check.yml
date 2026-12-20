@@ -6,6 +6,80 @@ on:
 permissions:
   contents: read
 jobs:
+  pins:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [windows-x86_64, windows-aarch64, linux-x86_64, linux-aarch64, macos-aarch64, macos-x86_64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: build sigscan
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          cargo +stable build --locked --release -p sigscan 2>&1 | tail -3
+      - name: check pins
+        run: |
+          sh scripts/check-discord.sh "${{ matrix.platform }}" target/release/sigscan "$RUNNER_TEMP/distro" > out.txt 2>&1 && echo "all ok" || echo "MISSES"
+          grep -c '^ok ' out.txt || true
+          grep -v '^ok ' out.txt | cut -c1-700
+          echo "---- target context menus"
+          grep -i 'target context menus' out.txt | cut -c1-1800
+  lint:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: toolchain
+        run: rustup toolchain install stable --profile minimal --component clippy --no-self-update
+      - name: clippy
+        run: cargo +stable clippy --locked -p phoenix-runtime-desktop -p phoenix-runtime -p phoenix-sigs -p sigscan --all-targets -- -D warnings
+      - name: tests
+        run: cargo +stable test --locked -p phoenix-runtime-desktop -p phoenix-sigs
+      - name: the plugin harness still compiles
+        run: cargo +stable check --locked -p plugin-harness
+  # Builds the Windows loader and injector from this branch, so the change can
+  # be run in a real Discord without a Rust toolchain on that PC.
+  windows-build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      # As nix/release.nix builds it: static CRT, and marked a prerelease build.
+      RUSTFLAGS: -C target-feature=+crt-static
+      SUNBIRD_PRERELEASE: ${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustc +stable --version
+      - name: build the loader and the injector
+        run: cargo +stable build --locked --release -p phoenix-loader -p phoenix-inject
+      - name: what was built
+        shell: bash
+        run: |
+          ls -l target/release/phoenix.dll target/release/phoenix-inject.exe
+          sha256sum target/release/phoenix.dll target/release/phoenix-inject.exe
+          git log -1 --format='%H %s'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sunbird-folder-test
+          path: |
+            target/release/phoenix.dll
+            target/release/phoenix-inject.exe
+          retention-days: 7
+          if-no-files-found: error
   phone:
     runs-on: ubuntu-latest
     timeout-minutes: 30

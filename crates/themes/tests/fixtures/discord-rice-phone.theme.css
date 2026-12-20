@@ -2,7 +2,7 @@
  * @name discord-rice (phone)
  * @description The discord-rice colours for Discord on a phone, through Sunbird: dark grey, light grey words, no blue.
  * @author Plyxen
- * @version 0.8.1
+ * @version 0.8.2
  * @source https://github.com/Plyxen/discord-rice
  * @mode dark
  * @param accent color #d6d6d6 Accent
@@ -48,12 +48,12 @@
     --interactive-text-active: #fafafa; --message-background-hover: #ffffff08;
     --background-mod-muted: #ffffff0f; --background-mod-subtle: #ffffff0f;
     --interactive-background-hover: #ffffff0f; --reaction-background-default: #ffffff0f;
-    --user-profile-background-hover: #ffffff0f; --background-accent: #ffffff14;
+    --user-profile-background-hover: #ffffff0f; --background-accent: #262626;
     --background-mod-normal: #ffffff14; --control-critical-secondary-background-default: #ffffff14;
     --control-secondary-background-default: #ffffff14; --checkbox-background-default: #ffffff14;
     --switch-background-default: #ffffff14; --switch-background-hover: #ffffff14;
     --badge-secondary-background: #ffffff14; --progressbar-track-background: #ffffff14;
-    --slider-track-background: #ffffff14; --control-icon-only-background-active: #ffffff1a;
+    --slider-track-background: #262626; --control-icon-only-background-active: #ffffff1a;
     --interactive-background-active: #ffffff1a; --background-mod-strong: #ffffff24;
     --checkbox-background-hover: #ffffff24; --control-critical-secondary-background-active: #ffffff33;
     --control-secondary-background-active: #ffffff33; --control-critical-primary-icon-default: #141414;
@@ -81,7 +81,7 @@
     --badge-expressive-background: #fafafa; --switch-thumb-background-default: #a3a3a3;
     --control-overlay-secondary-background-default: #00000080;
     --control-overlay-secondary-background-active: #00000066; --app-frame-border: #ffffff14;
-    --border-feedback-critical: #ffffff14; --border-focus: #ffffff14; --border-normal: #ffffff14;
+    --border-feedback-critical: #262626; --border-focus: #262626; --border-normal: #ffffff14;
     --border-strong: #ffffff14; --border-subtle: #ffffff14; --checkbox-border-default: #ffffff14;
     --radio-border-default: #ffffff14; --switch-border-default: #ffffff14; --border-muted: #ffffff0d;
     --control-critical-secondary-border-default: #ffffff0d;
@@ -112,9 +112,9 @@
     --control-critical-primary-background-active: #ac505b; --icon-feedback-critical: #f08d95;
     --text-feedback-critical: #f08d95; --icon-feedback-positive: #7bcc98; --text-feedback-positive: #7bcc98;
     --icon-feedback-warning: #e2bf76; --text-feedback-warning: #e2bf76; --icon-feedback-info: #8fbee0;
-    --notice-background-positive: #5bac7a; --background-feedback-critical: #df7e8633;
-    --background-feedback-positive: #6bbc8933; --background-feedback-warning: #d2af6733;
-    --background-feedback-info: #7faed033; --polls-victor-fill: #6bbc891a; --mention-background: #d6d6d61a;
+    --notice-background-positive: #5bac7a; --background-feedback-critical: #3d292b;
+    --background-feedback-positive: #25362b; --background-feedback-warning: #3a3325;
+    --background-feedback-info: #29333a; --polls-victor-fill: #6bbc891a; --mention-background: #d6d6d61a;
     --polls-voted-fill: #d6d6d61a; --message-mentioned-background-default: #fafafa0d;
     --message-mentioned-background-hover: #fafafa0a; --message-highlight-background-default: #d6d6d612;
     --message-highlight-background-hover: #d6d6d60d; --reaction-background-reacted-default: #d6d6d633;
@@ -124,5 +124,5 @@
     --togglebutton-background-selected-hover: #ffffff33; --togglebutton-border-active: #d6d6d6;
     --switch-thumb-icon-active: #d6d6d6; --datepicker-range-background-default: #ffffff24;
     --datepicker-range-background-hover: #ffffff33; --button-outline-brand-background-hover: #d6d6d6;
-    --button-outline-brand-border-active: #a3a3a3; --mobile-legacy-button-secondary-border-default: #ffffff1f;
+    --button-outline-brand-border-active: #a3a3a3; --mobile-legacy-button-secondary-border-default: #313131;
 }
