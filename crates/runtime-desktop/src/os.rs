@@ -133,7 +133,7 @@ mod windows {
       fn GetAsyncKeyState(key: i32) -> i16;
       fn GetKeyState(key: i32) -> i16;
       fn GetSystemMetrics(index: i32) -> i32;
-      fn GetActiveWindow() -> isize;
+      fn GetCapture() -> isize;
       fn IsZoomed(hwnd: isize) -> i32;
       fn ReleaseCapture() -> i32;
    }
@@ -226,11 +226,12 @@ mod windows {
          const SC_RESTORE: usize = 0xF120;
          /// `SC_MOVE | HTCAPTION`, a move by the title bar.
          const SC_DRAG: usize = 0xF012;
-         // SAFETY: Win32 calls on this thread's own active window, the one the
-         // press activated. GPUI captures the mouse on a press, and the move
-         // needs it free.
+         // SAFETY: Win32 calls on this thread's own window. GPUI captures the
+         // mouse for it before it hands out a press, but not for one on
+         // Discord's own drag strip, which it hands out too and Windows moves
+         // the window by. The move needs the mouse free.
          unsafe {
-            let window = GetActiveWindow();
+            let window = GetCapture();
             if window == 0 {
                return;
             }
