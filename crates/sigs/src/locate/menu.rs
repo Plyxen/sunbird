@@ -1397,13 +1397,17 @@ pub fn target_menus(ix: &Index<'_>, item_size: usize) -> Found<TargetMenus> {
          b"EDIT_CHANNEL",
          b"COPY_ID_CHANNEL",
       ]),
-      group_dm: menu("group dm", &[b"EDIT_GDM", b"LEAVE_GROUP_DM", b"COPY_ID_CHANNEL"]),
-      folder:   folder_menu(ix, &guild),
+      group_dm: menu("group dm", &[
+         b"EDIT_GDM",
+         b"LEAVE_GROUP_DM",
+         b"COPY_ID_CHANNEL",
+      ]),
+      folder: folder_menu(ix, &guild),
       guild,
    };
-   match (&menus.user, &menus.channel, &menus.group_dm, &menus.guild, &menus.folder) {
-      (Err(user), Err(channel), Err(group_dm), Err(guild), Err(folder)) => {
-         Err(format!("{user}; {channel}; {group_dm}; {guild}; {folder}"))
+   match (&menus.user, &menus.channel, &menus.group_dm, &menus.guild) {
+      (Err(user), Err(channel), Err(group_dm), Err(guild)) => {
+         Err(format!("{user}; {channel}; {group_dm}; {guild}"))
       },
       _ => Ok(menus),
    }
@@ -1441,36 +1445,7 @@ fn folder_menu(ix: &Index<'_>, guild: &Found<TargetMenu>) -> Found<Option<Folder
    if item_new(ix, &flat, ROW)? != items.new {
       return Err("the folder menu builds items of another type".to_owned());
    }
-   // Where each argument is first spilled. The id is spilled first, for the
-   // store lookup that opens the builder; what follows it on Linux and macOS
-   // is the context, kept for the rows' handlers.
-   let spills = (0..3)
-      .filter_map(|arg| {
-         let mut first = None;
-         let mut at = 0_usize;
-         flow::follow(ix.isa, &flat, ix.isa.slot_arg(arg)?, |step, holds| {
-            let spilled = match step.op {
-               Op::Store {
-                  value: Value::Reg(value),
-                  size: 8,
-                  ..
-               } => holds(value),
-               Op::StorePair {
-                  values, size: 8, ..
-               } => values.iter().any(|&value| holds(value)),
-               _ => false,
-            };
-            if spilled && first.is_none() {
-               first = Some(at);
-            }
-            at += 1;
-         });
-         first.map(|at| (at, arg))
-      })
-      .min();
-   let Some((_, id_arg)) = spills else {
-      return Err("the folder menu spills none of its arguments".to_owned());
-   };
+   let id_arg = id_arg(ix, &flat).ok_or("the folder menu takes no id")?;
    let (select, action_tag) = item_select(ix, &func)?;
    Ok(Some(FolderMenu {
       build,
@@ -1730,64 +1705,29 @@ fn item_new(ix: &Index<'_>, steps: &[Step], id: &[u8]) -> Found<usize> {
    only(found, "the server menu item constructor")
 }
 
-/// The argument the builder spills first, which is the id: the store
-/// lookups it runs take it from the stack, by reference on Linux and macOS
-/// and by value on Windows, while the context stays in a register.
+/// The first argument spilled to the stack is the ID. Folder menus can
+/// keep it in a callee-saved register through several calls first.
 #[cfg(desktop_locators)]
-fn id_arg(ix: &Index<'_>, head: &[Step]) -> Option<usize> {
-   let sp = ix.isa.sp();
-   let args = (0..3).map(|at| ix.isa.slot_arg(at)).collect::<Option<Vec<Reg>>>()?;
-   let mut live = args.clone();
-   let mut frames = HashSet::from([sp]);
-   let mut sized = false;
-   let probed = if ix.isa == crate::index::Isa::Aarch64 { 15 } else { 0 };
-   for step in head {
-      // Windows probes a large frame's stack with a call taking its size.
-      let probe = std::mem::replace(
-         &mut sized,
-         matches!(step.op, Op::Imm { reg, .. } if reg == probed),
-      );
-      match step.op {
-         Op::Offset { reg, base, .. }
-         | Op::Move {
-            dst: reg,
-            src: base,
-         } if frames.contains(&base) => {
-            frames.insert(reg);
-         },
-         Op::Store {
-            value: Value::Reg(value),
-            base,
-            size: 8,
-            ..
-         } if frames.contains(&base) => {
-            if let Some(arg) = live.iter().position(|&reg| reg == value) {
-               return Some(arg);
-            }
-         },
-         Op::StorePair {
-            values,
-            base,
-            size: 8,
-            ..
-         } if frames.contains(&base) => {
-            if let Some(arg) = values
-               .iter()
-               .find_map(|&value| live.iter().position(|&reg| reg == value))
-            {
-               return Some(arg);
-            }
-         },
-         Op::Call(_) if !probe => return None,
-         _ => {},
+fn id_arg(ix: &Index<'_>, flat: &[Step]) -> Option<usize> {
+   let [a, b, c] = [0, 1, 2].map(|i| ix.isa.slot_arg(i));
+   let steps = seeded_steps(ix, flat.to_vec(), &[(a?, 0), (b?, 1), (c?, 2)]);
+   let mut id = None;
+   flow::walk(ix.isa, &steps, |_, step, regs| {
+      if id.is_some() {
+         return;
       }
-      for (arg, reg) in live.iter_mut().zip(&args) {
-         if step.writes & (1 << *reg) != 0 {
-            *arg = Reg::MAX;
+      for (base, _, value) in stored_words(ix, step) {
+         let Value::Reg(reg) = value else { continue };
+         if let Val::Stack(at) = regs[usize::from(base)]
+            && at < crate::locate::ARG / 2
+            && let Some(arg @ 0..=2) = arg_offset(regs[usize::from(reg)])
+         {
+            id = usize::try_from(arg).ok();
+            break;
          }
       }
-   }
-   None
+   });
+   id
 }
 
 /// The click handler the menu asks for each row's action, from the vtables

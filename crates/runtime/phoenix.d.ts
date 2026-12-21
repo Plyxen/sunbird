@@ -1979,7 +1979,7 @@ declare namespace Phoenix {
     /// rows. The menu closes on press. Desktop only. A runtime from before
     /// `"folder"` throws on it.
     addMenuAction?(options: {
-      target: "user" | "channel" | "guild" | "folder";
+      target: MenuContext["target"];
       label: string;
       icon?: Icon;
       danger?: boolean;
@@ -1992,7 +1992,7 @@ declare namespace Phoenix {
       visible?(ctx: MenuContext): boolean | Promise<boolean>;
       /// Required unless `children` is given.
       onPress?(ctx: MenuContext): void;
-      /// Makes the row a submenu of these.
+      /// Makes the row a submenu. Folder menus show the children inline.
       children?: {
         label: string;
         icon?: Icon;

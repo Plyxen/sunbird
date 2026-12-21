@@ -1147,10 +1147,12 @@ fn menu_target(ctx: &Ctx<'_>, name: &str) -> rquickjs::Result<MenuTarget> {
       "channel" => Ok(MenuTarget::Channel),
       "guild" => Ok(MenuTarget::Guild),
       "folder" => Ok(MenuTarget::Folder),
-      _ => Err(Exception::throw_type(
-         ctx,
-         "addMenuAction target must be user, channel, guild or folder",
-      )),
+      _ => {
+         Err(Exception::throw_type(
+            ctx,
+            "addMenuAction target must be user, channel, guild or folder",
+         ))
+      },
    }
 }
 
