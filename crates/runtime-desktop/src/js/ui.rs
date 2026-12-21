@@ -3742,6 +3742,21 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
       })?,
    )?;
    ui.set(
+      "windowSize",
+      Function::new(
+         ctx.clone(),
+         |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
+            let Some((width, height)) = crate::floating_panels::window_size() else {
+               return Ok(Value::new_null(ctx));
+            };
+            let out = Object::new(ctx.clone())?;
+            out.set("width", width)?;
+            out.set("height", height)?;
+            rquickjs::IntoJs::into_js(out, &ctx)
+         },
+      )?,
+   )?;
+   ui.set(
       "copy",
       Function::new(ctx.clone(), |ctx: Ctx<'js>, text: String| {
          phoenix_ui_desktop::copy(&text)
