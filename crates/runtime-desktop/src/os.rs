@@ -67,6 +67,13 @@ pub trait DesktopOs {
    /// The keys held down for a click on Discord's window, `None` where this
    /// OS can't tell.
    fn keys_held() -> Option<HeldKeys>;
+
+   /// From a press of the primary button on Discord's window: moves it with
+   /// the pointer until the button is released, or with `zoom` maximizes or
+   /// restores it.
+   // ponytail: Windows only; Wayland needs the press's serial from GPUI and
+   // macOS the `NSEvent`, neither tried yet.
+   fn move_window(_zoom: bool) {}
 }
 
 #[cfg(target_os = "linux")] pub use linux::Linux as Os;
@@ -126,6 +133,9 @@ mod windows {
       fn GetAsyncKeyState(key: i32) -> i16;
       fn GetKeyState(key: i32) -> i16;
       fn GetSystemMetrics(index: i32) -> i32;
+      fn GetActiveWindow() -> isize;
+      fn IsZoomed(hwnd: isize) -> i32;
+      fn ReleaseCapture() -> i32;
    }
 
    pub struct Windows;
@@ -204,6 +214,34 @@ mod windows {
             ctrl:      down(0x11),
             alt:       down(0x12),
          })
+      }
+
+      /// The system commands a title bar sends. They are posted, so Windows'
+      /// own move loop starts once GPUI is done with the press, and as commands
+      /// rather than as a press on the title bar, which GPUI would hand to
+      /// its listeners again.
+      fn move_window(zoom: bool) {
+         const WM_SYSCOMMAND: u32 = 0x0112;
+         const SC_MAXIMIZE: usize = 0xF030;
+         const SC_RESTORE: usize = 0xF120;
+         /// `SC_MOVE | HTCAPTION`, a move by the title bar.
+         const SC_DRAG: usize = 0xF012;
+         // SAFETY: Win32 calls on this thread's own active window, the one the
+         // press activated. GPUI captures the mouse on a press, and the move
+         // needs it free.
+         unsafe {
+            let window = GetActiveWindow();
+            if window == 0 {
+               return;
+            }
+            let command = match (zoom, IsZoomed(window) != 0) {
+               (false, _) => SC_DRAG,
+               (true, false) => SC_MAXIMIZE,
+               (true, true) => SC_RESTORE,
+            };
+            ReleaseCapture();
+            PostMessageW(window, WM_SYSCOMMAND, command, 0);
+         }
       }
    }
 
