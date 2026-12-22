@@ -19,6 +19,7 @@ use sunbird::plugin::{
    },
    discord::get,
    host::{
+      current_user,
       defer,
       now,
       sleep,
@@ -97,6 +98,8 @@ struct Board {
    summary:     Node,
    filters:     [(QuestView, Node); 4],
    view:        QuestView,
+   /// The account the quests belong to.
+   account:     Option<u64>,
    quests:      Vec<Quest>,
    generation:  u64,
    /// Counts Refresh presses, so only the newest one writes its result.
@@ -109,7 +112,16 @@ struct Board {
 thread_local! {
    static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
    static BOARD: RefCell<Option<Board>> = const { RefCell::new(None) };
-   static LIFETIMES: Cell<u64> = const { Cell::new(0) };
+   /// The request to open the board that is still waiting for its quests.
+   static OPENING: Cell<Option<u64>> = const { Cell::new(None) };
+   static LAST_ID: Cell<u64> = const { Cell::new(0) };
+}
+
+/// A number no board or request to open one had before.
+fn fresh_id() -> u64 {
+   let id = LAST_ID.get().wrapping_add(1);
+   LAST_ID.set(id);
+   id
 }
 
 #[derive(Debug)]
@@ -198,6 +210,18 @@ async fn fetch_quests() -> Result<Vec<Quest>, FetchError> {
       .enumerate()
       .map(|(index, entry)| parse_quest(entry, index))
       .collect())
+}
+
+/// The quests of the account in front, and that account. When another account
+/// comes to the front before the answer, it asks again as that one.
+async fn fetch_front_quests() -> (Option<u64>, Result<Vec<Quest>, FetchError>) {
+   loop {
+      let account = current_user();
+      let quests = fetch_quests().await;
+      if current_user() == account {
+         return (account, quests);
+      }
+   }
 }
 
 fn parse_quest(entry: &Value, index: usize) -> Quest {
@@ -472,7 +496,7 @@ fn rerender(board: &mut Board) -> Result<(), String> {
    Ok(())
 }
 
-fn open_board(quests: Vec<Quest>, view: QuestView) -> Result<(), String> {
+fn open_board(account: Option<u64>, quests: Vec<Quest>, view: QuestView) -> Result<(), String> {
    let now_ms = now();
    let root = Node::create(
       Hook::Root.into(),
@@ -543,8 +567,7 @@ fn open_board(quests: Vec<Quest>, view: QuestView) -> Result<(), String> {
          .as_ref()
          .map_or(0, |board| board.generation.wrapping_add(1))
    });
-   let lifetime = LIFETIMES.get().wrapping_add(1);
-   LIFETIMES.set(lifetime);
+   let lifetime = fresh_id();
    BOARD.set(Some(Board {
       _mounted: mounted,
       scroll,
@@ -552,6 +575,7 @@ fn open_board(quests: Vec<Quest>, view: QuestView) -> Result<(), String> {
       summary,
       filters,
       view,
+      account,
       quests,
       generation,
       refresh_seq: 0,
@@ -561,19 +585,20 @@ fn open_board(quests: Vec<Quest>, view: QuestView) -> Result<(), String> {
    Ok(())
 }
 
-fn show_board(quests: Vec<Quest>, view: QuestView) -> Result<(), String> {
+fn show_board(account: Option<u64>, quests: Vec<Quest>, view: QuestView) -> Result<(), String> {
    if BOARD.with_borrow(|slot| slot.is_some()) {
       BOARD.with_borrow_mut(|slot| {
          let Some(board) = slot.as_mut() else {
             return Ok(());
          };
          board.generation = board.generation.wrapping_add(1);
+         board.account = account;
          board.quests = quests;
          board.view = view;
          rerender(board)
       })
    } else {
-      open_board(quests, view)
+      open_board(account, quests, view)
    }
 }
 
@@ -604,15 +629,22 @@ async fn refresh_board() {
          (board.lifetime, board.generation, board.refresh_seq)
       })
    });
-   match fetch_quests().await {
+   let (account, quests) = fetch_front_quests().await;
+   let now = BOARD.with_borrow(|slot| {
+      slot
+         .as_ref()
+         .map(|board| (board.lifetime, board.generation, board.refresh_seq))
+   });
+   if now != started {
+      return;
+   }
+   match quests {
       Ok(quests) => {
          let result = BOARD.with_borrow_mut(|slot| {
             let Some(board) = slot.as_mut() else {
                return Ok(());
             };
-            if Some((board.lifetime, board.generation, board.refresh_seq)) != started {
-               return Ok(());
-            }
+            board.account = account;
             board.quests = quests;
             rerender(board)
          });
@@ -667,10 +699,18 @@ fn chosen_view(invocation: &Invocation) -> QuestView {
 }
 
 async fn open_from_entry(view: QuestView) -> Outcome {
-   match fetch_quests().await {
+   let request = fresh_id();
+   OPENING.set(Some(request));
+   let (account, quests) = fetch_front_quests().await;
+   if OPENING.get() != Some(request) {
+      // The board was asked for again meanwhile, and that request shows it.
+      return Outcome::None;
+   }
+   OPENING.set(None);
+   match quests {
       Ok(quests) => {
          let count = quests.len();
-         match show_board(quests, view) {
+         match show_board(account, quests, view) {
             Ok(()) => {
                write(
                   Level::Info,
@@ -727,6 +767,20 @@ impl Plugin for DiscordQuests {
 
    async fn invoked(_tag: Hook, invocation: Invocation, _place: Place) -> Outcome {
       open_from_entry(chosen_view(&invocation)).await
+   }
+
+   async fn account_switched(user: u64) {
+      // Closes a board with the account before's quests, and opens it again
+      // as `user` unless a request to open it is waiting already.
+      let closed = BOARD
+         .with_borrow_mut(|slot| slot.take_if(|board| board.account != Some(user)))
+         .map(|board| board.view);
+      if let Some(view) = closed
+         && OPENING.get().is_none()
+         && let Outcome::Reply(message) = open_from_entry(view).await
+      {
+         toast(&message);
+      }
    }
 
    async fn setting_pressed(key: String) {
