@@ -179,6 +179,85 @@ scenario!(refreshes_the_board_from_discord, |app| {
    );
 });
 
+scenario!(opens_a_new_board_after_it_was_closed, |app| {
+   app.reply_with(quests_request(), 200, &quests());
+   drop(app.command("quests", ""));
+   assert_eq!(app.page().texts(), ACTIVE_VIEW);
+
+   app.page().dismiss();
+   // A board the plugin still held would be redrawn on Ready instead of
+   // opening again.
+   app.reply_with(quests_request(), 200, &quests());
+   drop(app.command("quests", "ready"));
+
+   assert_eq!(app.page().title(), "Discord Quests");
+   assert_eq!(app.page().texts(), READY_VIEW);
+});
+
+scenario!(lists_the_tasks_a_quest_needs_all_of, |app| {
+   app.reply_with(quests_request(), 200, &json!({
+      "quests": [{
+         "id": "both",
+         "config": {
+            "messages": { "quest_name": "Do both" },
+            "rewards_config": {
+               "rewards": [{ "orb_quantity": 100, "messages": { "name": "100 Orbs" } }],
+            },
+            "task_config_v2": {
+               "join_operator": "and",
+               "tasks": {
+                  "WATCH_VIDEO": { "target": 600 },
+                  "PLAY_ON_DESKTOP": { "target": 900 },
+               },
+            },
+         },
+         "user_status": {
+            "enrolled_at": "2026-01-01T00:00:00Z",
+            "progress": { "WATCH_VIDEO": { "value": 600 } },
+         },
+      }],
+   }));
+
+   drop(app.command("quests", ""));
+
+   assert_eq!(
+      app.page().texts()[4],
+      "In progress · 100 Orbs · No deadline listed · Also needed: Play on desktop 0s of 15m (0%)"
+   );
+});
+
+scenario!(drops_a_reward_once_claiming_has_ended, |app| {
+   app.reply_with(quests_request(), 200, &json!({
+      "quests": [{
+         "id": "late",
+         "config": {
+            "messages": { "quest_name": "Late quest" },
+            "expires_at": "2020-01-01T00:00:00Z",
+            "rewards_config": {
+               "rewards_expire_at": "2020-01-08T00:00:00Z",
+               "rewards": [{ "orb_quantity": 150, "messages": { "name": "150 Orbs" } }],
+            },
+            "task_config_v2": { "tasks": { "PLAY_ON_DESKTOP": { "target": 900 } } },
+         },
+         "user_status": {
+            "enrolled_at": "2019-12-01T00:00:00Z",
+            "completed_at": "2019-12-02T00:00:00Z",
+            "progress": { "PLAY_ON_DESKTOP": { "value": 900 } },
+         },
+      }],
+   }));
+
+   drop(app.command("quests", "ready"));
+   assert_eq!(app.page().texts()[1], "0 active quests · 0 ready to claim");
+
+   app.page().press(3);
+   assert!(
+      app.page().texts()[4].starts_with("Expired · 150 Orbs · Ended "),
+      "{:?}",
+      app.page().texts()
+   );
+});
+
 scenario!(says_when_discord_refuses_the_request, |app| {
    app.reply(quests_request(), 429);
 

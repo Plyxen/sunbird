@@ -1,4 +1,7 @@
-use std::cell::RefCell;
+use std::cell::{
+   Cell,
+   RefCell,
+};
 
 use exports::sunbird::plugin::ui_handler::Event;
 use sunbird::plugin::{
@@ -88,19 +91,25 @@ enum Hook {
 }
 
 struct Board {
-   _mounted:  Mounted,
-   scroll:    Node,
-   list:      Node,
-   summary:   Node,
-   filters:   [(QuestView, Node); 4],
-   view:      QuestView,
-   quests:    Vec<Quest>,
-   generation: u64,
+   _mounted:    Mounted,
+   scroll:      Node,
+   list:        Node,
+   summary:     Node,
+   filters:     [(QuestView, Node); 4],
+   view:        QuestView,
+   quests:      Vec<Quest>,
+   generation:  u64,
+   /// Counts Refresh presses, so only the newest one writes its result.
+   refresh_seq: u64,
+   /// Fixed for the board's whole life, so its countdown loop stops when
+   /// another board replaces it.
+   lifetime:    u64,
 }
 
 thread_local! {
    static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
    static BOARD: RefCell<Option<Board>> = const { RefCell::new(None) };
+   static LIFETIMES: Cell<u64> = const { Cell::new(0) };
 }
 
 #[derive(Debug)]
@@ -211,13 +220,22 @@ fn parse_quest(entry: &Value, index: usize) -> Quest {
       .unwrap_or_else(|| (Vec::new(), 0));
 
    let status = first_value(entry, &[&["user_status"], &["userStatus"]]);
-   let tasks = config
+   let (tasks, all_required) = config
       .as_ref()
       .map(|config| parse_tasks(config, status.as_ref()))
       .unwrap_or_default();
    let expires_at_ms = config
       .as_ref()
       .and_then(|config| first_text(config, &[&["expires_at"], &["expiresAt"]]))
+      .and_then(|raw| parse_timestamp_ms(&raw));
+   let rewards_expire_at_ms = config
+      .as_ref()
+      .and_then(|config| {
+         first_text(config, &[&["rewards_config", "rewards_expire_at"], &[
+            "rewardsConfig",
+            "rewardsExpireAt",
+         ]])
+      })
       .and_then(|raw| parse_timestamp_ms(&raw));
    let status_flag = |paths: &[&[&str]]| {
       status
@@ -240,6 +258,8 @@ fn parse_quest(entry: &Value, index: usize) -> Quest {
       orb_total,
       tasks,
       expires_at_ms,
+      rewards_expire_at_ms,
+      all_required,
       enrolled,
       completed,
       claimed,
@@ -278,8 +298,10 @@ fn parse_rewards(config: &Value) -> (Vec<Reward>, u64) {
    (parsed, total)
 }
 
-fn parse_tasks(config: &Value, status: Option<&Value>) -> Vec<Task> {
+/// The quest's tasks, and whether all of them are needed rather than any one.
+fn parse_tasks(config: &Value, status: Option<&Value>) -> (Vec<Task>, bool) {
    let mut entries = Vec::new();
+   let mut all_required = false;
    for key in [
       "task_config_v2",
       "taskConfigV2",
@@ -290,6 +312,8 @@ fn parse_tasks(config: &Value, status: Option<&Value>) -> Vec<Task> {
          let found = tasks.entries();
          if !found.is_empty() {
             entries = found;
+            all_required = first_text(config, &[&[key, "join_operator"], &[key, "joinOperator"]])
+               .is_some_and(|join| join.eq_ignore_ascii_case("and"));
             break;
          }
       }
@@ -300,7 +324,7 @@ fn parse_tasks(config: &Value, status: Option<&Value>) -> Vec<Task> {
       ]]))
    });
    let progress = status.and_then(|status| status.get("progress"));
-   entries
+   let tasks = entries
       .into_iter()
       .map(|(key, task)| {
          let target = first_number(&task, &[&["target"]]).unwrap_or(0.0);
@@ -319,7 +343,8 @@ fn parse_tasks(config: &Value, status: Option<&Value>) -> Vec<Task> {
             current,
          }
       })
-      .collect()
+      .collect();
+   (tasks, all_required)
 }
 
 const fn stack(gap: Space, align: Align, wrap: bool) -> Stack {
@@ -408,11 +433,22 @@ fn build_quest_list(quests: &[Quest], view: QuestView, now_ms: u64) -> Result<No
 
       let mut meta = vec![status.label().to_owned(), quest.reward_text()];
       if status != Status::Claimed {
-         meta.push(deadline_text(quest.expires_at_ms, now_ms));
+         meta.push(deadline_text(quest.deadline_ms(now_ms), now_ms));
       }
-      let other = quest.other_task_labels();
-      if !other.is_empty() {
-         meta.push(format!("Other options: {}", other.join(", ")));
+      if quest.all_required {
+         let needed = quest
+            .remaining_required()
+            .iter()
+            .map(|task| format!("{} {}", action_label(&task.key), task_progress(task, false)))
+            .collect::<Vec<_>>();
+         if !quest.completed && !needed.is_empty() {
+            meta.push(format!("Also needed: {}", needed.join(", ")));
+         }
+      } else {
+         let other = quest.other_task_labels();
+         if !other.is_empty() {
+            meta.push(format!("Other options: {}", other.join(", ")));
+         }
       }
       card.insert(&text_node(&meta.join(" · "), TextStyle::Muted)?, None);
       list.insert(&card, None);
@@ -503,8 +539,12 @@ fn open_board(quests: Vec<Quest>, view: QuestView) -> Result<(), String> {
       .try_into()
       .map_err(|_| "Could not build the quest filters".to_owned())?;
    let generation = BOARD.with_borrow(|slot| {
-      slot.as_ref().map_or(0, |board| board.generation.wrapping_add(1))
+      slot
+         .as_ref()
+         .map_or(0, |board| board.generation.wrapping_add(1))
    });
+   let lifetime = LIFETIMES.get().wrapping_add(1);
+   LIFETIMES.set(lifetime);
    BOARD.set(Some(Board {
       _mounted: mounted,
       scroll,
@@ -514,8 +554,10 @@ fn open_board(quests: Vec<Quest>, view: QuestView) -> Result<(), String> {
       view,
       quests,
       generation,
+      refresh_seq: 0,
+      lifetime,
    }));
-   defer(Hook::Root.into(), 0);
+   defer(Hook::Root.into(), lifetime);
    Ok(())
 }
 
@@ -553,14 +595,21 @@ fn change_view(view: QuestView) {
 }
 
 async fn refresh_board() {
-   let started = BOARD.with_borrow(|slot| slot.as_ref().map(|board| board.generation));
+   // A second Refresh can finish before the first: only the newest one, on
+   // the same board, may write.
+   let started = BOARD.with_borrow_mut(|slot| {
+      slot.as_mut().map(|board| {
+         board.refresh_seq = board.refresh_seq.wrapping_add(1);
+         (board.generation, board.refresh_seq)
+      })
+   });
    match fetch_quests().await {
       Ok(quests) => {
          let result = BOARD.with_borrow_mut(|slot| {
             let Some(board) = slot.as_mut() else {
                return Ok(());
             };
-            if Some(board.generation) != started {
+            if Some((board.generation, board.refresh_seq)) != started {
                return Ok(());
             }
             board.quests = quests;
@@ -707,17 +756,23 @@ impl Plugin for DiscordQuests {
       }
    }
 
-   async fn deferred(tag: Hook, _id: u64) {
+   async fn deferred(tag: Hook, lifetime: u64) {
       if tag != Hook::Root {
          return;
       }
       loop {
-         let open = BOARD.with_borrow(|slot| slot.is_some());
+         // Each board starts its own loop; the loop ends with its board, even
+         // when a new board is already open.
+         let open = BOARD.with_borrow(|slot| {
+            slot
+               .as_ref()
+               .is_some_and(|board| board.lifetime == lifetime)
+         });
          if !open {
             return;
          }
          let result = BOARD.with_borrow_mut(|slot| {
-            let Some(board) = slot.as_mut() else {
+            let Some(board) = slot.as_mut().filter(|board| board.lifetime == lifetime) else {
                return Ok(());
             };
             rerender(board)

@@ -72,27 +72,36 @@ pub struct Task {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Quest {
-   pub id:            String,
-   pub name:          String,
-   pub rewards:       Vec<Reward>,
-   pub orb_total:     u64,
-   pub tasks:         Vec<Task>,
-   pub expires_at_ms: Option<i64>,
-   pub enrolled:      bool,
-   pub completed:     bool,
-   pub claimed:       bool,
+   pub id:                   String,
+   pub name:                 String,
+   pub rewards:              Vec<Reward>,
+   pub orb_total:            u64,
+   pub tasks:                Vec<Task>,
+   pub expires_at_ms:        Option<i64>,
+   /// When claiming the reward ends, apart from when the activity ends.
+   pub rewards_expire_at_ms: Option<i64>,
+   /// Whether every task is needed (Discord's `and` join), not just one of
+   /// them.
+   pub all_required:         bool,
+   pub enrolled:             bool,
+   pub completed:            bool,
+   pub claimed:              bool,
 }
 
 impl Quest {
    pub fn status(&self, now_ms: u64) -> Status {
+      let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
       if self.claimed {
          Status::Claimed
       } else if self.completed {
-         Status::ReadyToClaim
-      } else if self
-         .expires_at_ms
-         .is_some_and(|ends| ends <= i64::try_from(now_ms).unwrap_or(i64::MAX))
-      {
+         // A finished quest stays claimable after the activity ends, until
+         // its reward deadline.
+         if self.rewards_expire_at_ms.is_some_and(|ends| ends <= now) {
+            Status::Expired
+         } else {
+            Status::ReadyToClaim
+         }
+      } else if self.expires_at_ms.is_some_and(|ends| ends <= now) {
          Status::Expired
       } else if self.enrolled {
          Status::InProgress
@@ -117,6 +126,28 @@ impl Quest {
             .iter()
             .min_by_key(|task| task_priority(&task.key))
       })
+   }
+
+   /// The deadline that matters for the quest's status: the reward deadline
+   /// once it is ready to claim, the activity's before.
+   pub fn deadline_ms(&self, now_ms: u64) -> Option<i64> {
+      if self.status(now_ms) == Status::ReadyToClaim {
+         self.rewards_expire_at_ms.or(self.expires_at_ms)
+      } else {
+         self.expires_at_ms
+      }
+   }
+
+   /// For a quest that needs every task, the ones besides the primary task
+   /// that are not finished yet.
+   pub fn remaining_required(&self) -> Vec<&Task> {
+      let primary = self.primary_task().map(|task| task.key.as_str());
+      self
+         .tasks
+         .iter()
+         .filter(|task| Some(task.key.as_str()) != primary)
+         .filter(|task| task.target <= 0.0 || task.current < task.target)
+         .collect()
    }
 
    pub fn other_task_labels(&self) -> Vec<String> {

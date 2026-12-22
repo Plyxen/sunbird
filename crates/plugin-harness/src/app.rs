@@ -2657,6 +2657,17 @@ impl Page<'_> {
       phoenix_runtime::wasm_page_event(self.id, PageEvent::Pressed(key));
       self.app.settle();
    }
+
+   /// Closes the page as the user would, which tells the plugin it was
+   /// dismissed.
+   ///
+   /// # Panics
+   ///
+   /// When the plugin is still running ten seconds later.
+   pub fn dismiss(&self) {
+      phoenix_runtime::wasm_page_event(self.id, PageEvent::Dismissed);
+      self.app.settle();
+   }
 }
 
 /// One of a plugin's settings.
