@@ -15,7 +15,15 @@ jobs:
           persist-credentials: false
       - name: toolchains
         run: |
-          sudo apt-get install -y brotli jq binaryen > /dev/null; wasm-opt --version
+          sudo apt-get install -y brotli jq > /dev/null
+          # binaryen from its official release; Ubuntu's is too old for plugin-pack's flags.
+          v=version_133; f=binaryen-$v-x86_64-linux.tar.gz
+          curl -fsSL --proto =https -o "$RUNNER_TEMP/$f" "https://github.com/WebAssembly/binaryen/releases/download/$v/$f"
+          curl -fsSL --proto =https -o "$RUNNER_TEMP/$f.sha256" "https://github.com/WebAssembly/binaryen/releases/download/$v/$f.sha256"
+          (cd "$RUNNER_TEMP" && sha256sum -c "$f.sha256")
+          tar -xzf "$RUNNER_TEMP/$f" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/binaryen-$v/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/binaryen-$v/bin/wasm-opt" --version
           rustup toolchain install stable --profile minimal --component clippy --no-self-update
           rustup toolchain install nightly-2026-11-20 --profile minimal --component rust-src,rustfmt,clippy --target wasm32-unknown-unknown --no-self-update
       - name: formatting of the changed plugin files
