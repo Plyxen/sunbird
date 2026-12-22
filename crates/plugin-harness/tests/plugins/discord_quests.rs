@@ -283,6 +283,41 @@ scenario!(drops_a_reward_once_claiming_has_ended, |app| {
    );
 });
 
+scenario!(shows_the_quests_of_the_account_switched_to, |app| {
+   app.reply_with(quests_request(), 200, &quests());
+   drop(app.command("quests", "all"));
+
+   app.reply_with(quests_request(), 200, &json!({ "quests": [] }));
+   app.switch_to(42);
+   app.wait_until("the board asking again", |app| app.requests().len() == 2);
+
+   assert_eq!(
+      app.page().texts()[2],
+      "Discord did not return any quests for this account."
+   );
+});
+
+scenario!(asks_again_when_the_account_switches_before_the_answer, |app| {
+   app.reply_with(quests_request(), 200, &quests());
+   app.switch_before_reply(42);
+
+   drop(app.command("quests", ""));
+
+   assert_eq!(app.requests(), [quests_request(), quests_request()]);
+   assert_eq!(app.page().texts(), ACTIVE_VIEW);
+});
+
+scenario!(shows_the_view_asked_for_last, |app| {
+   app.reply_with(quests_request(), 200, &quests());
+   app.command_before_reply("quests", "ready");
+
+   // Its answer comes after the command's.
+   app.setting("open").press();
+
+   assert_eq!(app.requests().len(), 2);
+   assert_eq!(app.page().texts(), READY_VIEW);
+});
+
 scenario!(says_when_discord_refuses_the_request, |app| {
    app.reply(quests_request(), 429);
 
