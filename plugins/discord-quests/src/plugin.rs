@@ -433,7 +433,7 @@ fn build_quest_list(quests: &[Quest], view: QuestView, now_ms: u64) -> Result<No
 
       let mut meta = vec![status.label().to_owned(), quest.reward_text()];
       if status != Status::Claimed {
-         meta.push(deadline_text(quest.deadline_ms(now_ms), now_ms));
+         meta.push(deadline_text(quest.deadline_ms(), now_ms));
       }
       if quest.all_required {
          let needed = quest
@@ -596,11 +596,12 @@ fn change_view(view: QuestView) {
 
 async fn refresh_board() {
    // A second Refresh can finish before the first: only the newest one, on
-   // the same board, may write.
+   // the same board, may write. The counters start over with each board, so
+   // the lifetime tells a reopened board from the one that asked.
    let started = BOARD.with_borrow_mut(|slot| {
       slot.as_mut().map(|board| {
          board.refresh_seq = board.refresh_seq.wrapping_add(1);
-         (board.generation, board.refresh_seq)
+         (board.lifetime, board.generation, board.refresh_seq)
       })
    });
    match fetch_quests().await {
@@ -609,7 +610,7 @@ async fn refresh_board() {
             let Some(board) = slot.as_mut() else {
                return Ok(());
             };
-            if Some((board.generation, board.refresh_seq)) != started {
+            if Some((board.lifetime, board.generation, board.refresh_seq)) != started {
                return Ok(());
             }
             board.quests = quests;

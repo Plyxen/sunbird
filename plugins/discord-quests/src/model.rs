@@ -128,10 +128,10 @@ impl Quest {
       })
    }
 
-   /// The deadline that matters for the quest's status: the reward deadline
-   /// once it is ready to claim, the activity's before.
-   pub fn deadline_ms(&self, now_ms: u64) -> Option<i64> {
-      if self.status(now_ms) == Status::ReadyToClaim {
+   /// The deadline that matters to the quest: the reward's once its tasks are
+   /// done, even after it passed, and the activity's before.
+   pub fn deadline_ms(&self) -> Option<i64> {
+      if self.completed {
          self.rewards_expire_at_ms.or(self.expires_at_ms)
       } else {
          self.expires_at_ms

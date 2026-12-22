@@ -408,6 +408,13 @@ impl Recorder {
       self.with(|state| state.page.clone())
    }
 
+   /// Forgets page `id` when the user closes it. The client has closed it by
+   /// then, so the runtime never asks for that itself.
+   pub fn page_dismissed(&self, id: u64) {
+      self.free(&format!("page {id}"));
+      self.with(|state| state.page.take_if(|(open, _)| *open == id));
+   }
+
    pub fn panel(&self) -> Option<PanelSpec> {
       self.with(|state| state.panel.clone())
    }

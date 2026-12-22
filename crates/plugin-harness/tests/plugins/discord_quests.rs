@@ -1,3 +1,8 @@
+use std::time::{
+   SystemTime,
+   UNIX_EPOCH,
+};
+
 use phoenix_runtime::CommandOutcome;
 use plugin_harness::{
    Api,
@@ -35,6 +40,20 @@ fn quests_request() -> Api {
    Api::Other {
       method: Method::Get,
       path:   "/quests/@me".to_owned(),
+   }
+}
+
+/// How the board words the time since 2020-01-08T00:00:00Z.
+fn since_rewards_ended() -> String {
+   const REWARDS_ENDED: u64 = 1_578_441_600;
+   let now = SystemTime::now()
+      .duration_since(UNIX_EPOCH)
+      .expect("the clock is past 1970")
+      .as_secs();
+   let hours = (now - REWARDS_ENDED) / 3600;
+   match (hours / 24, hours % 24) {
+      (days, 0) => format!("{days}d"),
+      (days, hours) => format!("{days}d {hours}h"),
    }
 }
 
@@ -250,11 +269,17 @@ scenario!(drops_a_reward_once_claiming_has_ended, |app| {
    drop(app.command("quests", "ready"));
    assert_eq!(app.page().texts()[1], "0 active quests · 0 ready to claim");
 
+   // The hour can turn while the board is drawn.
+   let before = since_rewards_ended();
    app.page().press(3);
+   let after = since_rewards_ended();
+   let page = app.page();
+   let shown = page.texts()[4];
    assert!(
-      app.page().texts()[4].starts_with("Expired · 150 Orbs · Ended "),
-      "{:?}",
-      app.page().texts()
+      [before, after]
+         .iter()
+         .any(|span| shown == format!("Expired · 150 Orbs · Ended {span} ago")),
+      "{shown}"
    );
 });
 
