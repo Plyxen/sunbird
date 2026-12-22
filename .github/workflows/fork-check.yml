@@ -1,0 +1,50 @@
+# Temporary, on the fork's ci-quests branch only. Not part of any pull request.
+name: fork check
+on:
+  push:
+    branches: [ci-quests]
+permissions:
+  contents: read
+jobs:
+  plugin-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: toolchains
+        run: |
+          sudo apt-get install -y brotli jq > /dev/null
+          rustup toolchain install stable --profile minimal --component clippy --no-self-update
+          rustup toolchain install nightly-2026-11-20 --profile minimal --component rust-src,rustfmt,clippy --target wasm32-unknown-unknown --no-self-update
+      - name: formatting of the changed plugin files
+        run: rustfmt +nightly-2026-11-20 --edition 2024 --check plugins/discord-quests/src/plugin.rs plugins/discord-quests/src/model.rs
+      - name: build the stand-in, sigscan and plugin-pack
+        run: cargo +stable build --locked --release -p stand-in -p sigscan -p plugin-pack
+      - name: events of the pinned Linux builds
+        run: |
+          sh scripts/check-discord.sh linux-x86_64 target/release/sigscan "$RUNNER_TEMP/distro" "$RUNNER_TEMP/ev" | tail -5
+          ls "$RUNNER_TEMP/ev"
+      - name: pack the plugins
+        run: |
+          mkdir -p "$RUNNER_TEMP/plugins"
+          target/release/plugin-pack --dev plugins/discord-quests --out "$RUNNER_TEMP/plugins/" > /dev/null
+          ls "$RUNNER_TEMP/plugins" | wc -l
+          ls -l "$RUNNER_TEMP/plugins/discord-quests.wasm"
+      - name: clippy on the plugin
+        working-directory: plugins
+        run: cargo clippy --locked -p discord-quests -- -D warnings
+      - name: clippy on the harness
+        run: cargo +stable clippy --locked -p plugin-harness --all-targets -- -D warnings
+      - name: discord-quests scenarios on each pinned build
+        run: |
+          for ev in "$RUNNER_TEMP"/ev/*.events; do
+            echo "== Discord $(basename "$ev" .events)"
+            rm -rf "$RUNNER_TEMP/events"; mkdir "$RUNNER_TEMP/events"
+            cp "$ev" "$RUNNER_TEMP/events/linux.events"
+            SUNBIRD_STAND_IN="$PWD/target/release/libstand_in.so" \
+            SUNBIRD_EVENTS="$RUNNER_TEMP/events" \
+            SUNBIRD_PLUGINS="$RUNNER_TEMP/plugins" \
+              cargo +stable test --locked -p plugin-harness --test plugins -- discord_quests
+          done
