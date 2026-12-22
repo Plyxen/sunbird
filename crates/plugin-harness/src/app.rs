@@ -2665,6 +2665,7 @@ impl Page<'_> {
    ///
    /// When the plugin is still running ten seconds later.
    pub fn dismiss(&self) {
+      RECORDER.page_dismissed(self.id);
       phoenix_runtime::wasm_page_event(self.id, PageEvent::Dismissed);
       self.app.settle();
    }
