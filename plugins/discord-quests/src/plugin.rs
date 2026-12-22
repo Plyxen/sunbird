@@ -73,6 +73,9 @@ use crate::model::{
 
 const QUEST_PATH: &str = "/quests/@me";
 const PAGE_TITLE: &str = "Discord Quests";
+/// How often the quests are asked for before the board gives up on an answer
+/// for the account in front.
+const FETCH_TRIES: usize = 3;
 const VIEWS: [QuestView; 4] = [
    QuestView::Active,
    QuestView::Ready,
@@ -131,6 +134,8 @@ enum FetchError {
    Request,
    Http(u16),
    Data,
+   /// Every answer was for another account than the one in front.
+   Account,
 }
 
 impl FetchError {
@@ -156,6 +161,9 @@ impl FetchError {
          },
          Self::Data => {
             "Discord returned quest data in a format this plugin doesn't understand.".to_owned()
+         },
+         Self::Account => {
+            "Discord answered for another account. Try again in a little while.".to_owned()
          },
       }
    }
@@ -194,7 +202,9 @@ fn non_empty_number(value: Option<f64>) -> Option<f64> {
    value.filter(|number| number.is_finite() && *number > 0.0)
 }
 
-async fn fetch_quests() -> Result<Vec<Quest>, FetchError> {
+/// The quests Discord lists, and the account they belong to when one of them
+/// was accepted, since only an accepted quest names its user.
+async fn fetch_quests() -> Result<(Vec<Quest>, Option<u64>), FetchError> {
    let response = get(QUEST_PATH.to_owned())
       .await
       .map_err(|_| FetchError::Request)?;
@@ -207,25 +217,37 @@ async fn fetch_quests() -> Result<Vec<Quest>, FetchError> {
       return Err(FetchError::Data);
    }
    let entries = quests.items();
-   Ok(entries
+   let owner = entries.iter().find_map(|entry| {
+      first_value(entry, &[&["user_status", "user_id"], &[
+         "userStatus",
+         "userId",
+      ]])?
+      .unsigned()
+   });
+   let quests = entries
       .iter()
       .enumerate()
       .map(|(index, entry)| parse_quest(entry, index))
-      .collect())
+      .collect();
+   Ok((quests, owner))
 }
 
-/// The quests of the account in front, and that account. When another account
-/// comes to the front before the answer, it asks again, even if the first one
-/// is back by then.
+/// The quests of the account in front, and that account. It asks again when
+/// the answer is another account's, or when another account came to the front
+/// before it, even if the first one is back by then.
 async fn fetch_front_quests() -> (Option<u64>, Result<Vec<Quest>, FetchError>) {
-   loop {
+   for _ in 0..FETCH_TRIES {
       let account = current_user();
       let switches = SWITCHES.get();
-      let quests = fetch_quests().await;
-      if current_user() == account && SWITCHES.get() == switches {
-         return (account, quests);
+      let answer = fetch_quests().await;
+      let switched = current_user() != account || SWITCHES.get() != switches;
+      let owner = answer.as_ref().ok().and_then(|(_, owner)| *owner);
+      let foreign = owner.is_some() && account.is_some() && owner != account;
+      if !switched && !foreign {
+         return (account, answer.map(|(quests, _)| quests));
       }
    }
+   (current_user(), Err(FetchError::Account))
 }
 
 fn parse_quest(entry: &Value, index: usize) -> Quest {
