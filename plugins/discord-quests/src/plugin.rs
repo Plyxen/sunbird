@@ -115,6 +115,8 @@ thread_local! {
    /// The request to open the board that is still waiting for its quests.
    static OPENING: Cell<Option<u64>> = const { Cell::new(None) };
    static LAST_ID: Cell<u64> = const { Cell::new(0) };
+   /// How many account switches the plugin was told of.
+   static SWITCHES: Cell<u64> = const { Cell::new(0) };
 }
 
 /// A number no board or request to open one had before.
@@ -213,12 +215,14 @@ async fn fetch_quests() -> Result<Vec<Quest>, FetchError> {
 }
 
 /// The quests of the account in front, and that account. When another account
-/// comes to the front before the answer, it asks again as that one.
+/// comes to the front before the answer, it asks again, even if the first one
+/// is back by then.
 async fn fetch_front_quests() -> (Option<u64>, Result<Vec<Quest>, FetchError>) {
    loop {
       let account = current_user();
+      let switches = SWITCHES.get();
       let quests = fetch_quests().await;
-      if current_user() == account {
+      if current_user() == account && SWITCHES.get() == switches {
          return (account, quests);
       }
    }
@@ -586,18 +590,22 @@ fn open_board(account: Option<u64>, quests: Vec<Quest>, view: QuestView) -> Resu
 }
 
 fn show_board(account: Option<u64>, quests: Vec<Quest>, view: QuestView) -> Result<(), String> {
-   if BOARD.with_borrow(|slot| slot.is_some()) {
+   let same_account =
+      BOARD.with_borrow(|slot| slot.as_ref().is_some_and(|board| board.account == account));
+   if same_account {
       BOARD.with_borrow_mut(|slot| {
          let Some(board) = slot.as_mut() else {
             return Ok(());
          };
          board.generation = board.generation.wrapping_add(1);
-         board.account = account;
          board.quests = quests;
          board.view = view;
          rerender(board)
       })
    } else {
+      // A board with another account's quests goes before its successor is
+      // built, so they can't stay on screen when that fails.
+      drop(BOARD.take());
       open_board(account, quests, view)
    }
 }
@@ -640,14 +648,10 @@ async fn refresh_board() {
    }
    match quests {
       Ok(quests) => {
-         let result = BOARD.with_borrow_mut(|slot| {
-            let Some(board) = slot.as_mut() else {
-               return Ok(());
-            };
-            board.account = account;
-            board.quests = quests;
-            rerender(board)
-         });
+         let Some(view) = BOARD.with_borrow(|slot| slot.as_ref().map(|board| board.view)) else {
+            return;
+         };
+         let result = show_board(account, quests, view);
          if let Err(error) = result {
             write(
                Level::Warn,
@@ -770,6 +774,7 @@ impl Plugin for DiscordQuests {
    }
 
    async fn account_switched(user: u64) {
+      SWITCHES.set(SWITCHES.get().wrapping_add(1));
       // Closes a board with the account before's quests, and opens it again
       // as `user` unless a request to open it is waiting already.
       let closed = BOARD
@@ -794,6 +799,8 @@ impl Plugin for DiscordQuests {
    async fn ui_event(tag: Hook, event: Event, _place: Place) {
       if matches!(event, Event::Dismissed) {
          if tag == Hook::Root {
+            // Closing the board also calls off a request to show it.
+            OPENING.set(None);
             BOARD.with_borrow_mut(|slot| *slot = None);
          }
          return;

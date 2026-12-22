@@ -307,6 +307,17 @@ scenario!(asks_again_when_the_account_switches_before_the_answer, |app| {
    assert_eq!(app.page().texts(), ACTIVE_VIEW);
 });
 
+scenario!(opens_a_new_board_when_a_refresh_meets_a_switch, |app| {
+   app.reply_with(quests_request(), 200, &quests());
+   drop(app.command("quests", "ready"));
+
+   app.switch_before_reply(42);
+   app.page().press(4);
+
+   assert_eq!(app.requests().len(), 3);
+   assert_eq!(app.page().texts(), READY_VIEW);
+});
+
 scenario!(shows_the_view_asked_for_last, |app| {
    app.reply_with(quests_request(), 200, &quests());
    app.command_before_reply("quests", "ready");
