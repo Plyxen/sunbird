@@ -307,6 +307,27 @@ scenario!(asks_again_when_the_account_switches_before_the_answer, |app| {
    assert_eq!(app.page().texts(), ACTIVE_VIEW);
 });
 
+scenario!(refuses_the_quests_of_another_account, |app| {
+   let accepted_by = |user: u64| {
+      let mut body = quests();
+      body["quests"][1]["user_status"]["user_id"] = json!(user.to_string());
+      body
+   };
+   app.reply_with(quests_request(), 200, &accepted_by(app.me()));
+   drop(app.command("quests", ""));
+   assert_eq!(app.requests().len(), 1);
+   assert_eq!(app.page().texts(), ACTIVE_VIEW);
+
+   app.reply_with(quests_request(), 200, &accepted_by(app.me() + 1));
+   app.page().press(4);
+
+   assert_eq!(app.requests().len(), 4);
+   assert_eq!(app.toasts(), [
+      "Discord answered for another account. Try again in a little while."
+   ]);
+   assert_eq!(app.page().texts(), ACTIVE_VIEW);
+});
+
 scenario!(opens_a_new_board_when_a_refresh_meets_a_switch, |app| {
    app.reply_with(quests_request(), 200, &quests());
    drop(app.command("quests", "ready"));
