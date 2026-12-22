@@ -124,7 +124,8 @@ scenario!(switches_views_from_its_buttons, |app| {
    assert_eq!(app.page().texts(), ACTIVE_VIEW);
 
    app.page().press(3);
-   let all = app.page().texts();
+   let page = app.page();
+   let all = page.texts();
    assert_eq!(all.len(), 15);
    assert_eq!(all[0], "Your quests");
    assert_eq!(all[1], SUMMARY);
@@ -132,6 +133,9 @@ scenario!(switches_views_from_its_buttons, |app| {
    assert!(all[13].starts_with("Expired · 999 Orbs · Ended "));
    assert!(all[13].ends_with(" ago"));
    assert_eq!(all[14], FOOTER);
+
+   app.page().press(0);
+   assert_eq!(app.page().texts(), ACTIVE_VIEW);
 });
 
 scenario!(takes_a_view_from_its_command, |app| {

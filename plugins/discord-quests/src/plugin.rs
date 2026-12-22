@@ -15,7 +15,11 @@ use sunbird::plugin::{
       declare_command,
    },
    discord::get,
-   host::now,
+   host::{
+      defer,
+      now,
+      sleep,
+   },
    json::Value,
    log::{
       Level,
@@ -84,13 +88,14 @@ enum Hook {
 }
 
 struct Board {
-   _mounted: Mounted,
-   scroll:   Node,
-   list:     Node,
-   summary:  Node,
-   filters:  [(QuestView, Node); 4],
-   view:     QuestView,
-   quests:   Vec<Quest>,
+   _mounted:  Mounted,
+   scroll:    Node,
+   list:      Node,
+   summary:   Node,
+   filters:   [(QuestView, Node); 4],
+   view:      QuestView,
+   quests:    Vec<Quest>,
+   generation: u64,
 }
 
 thread_local! {
@@ -174,7 +179,11 @@ async fn fetch_quests() -> Result<Vec<Quest>, FetchError> {
       return Err(FetchError::Http(response.status));
    }
    let json = Value::parse(&response.body).ok_or(FetchError::Data)?;
-   let entries = json.get("quests").ok_or(FetchError::Data)?.items();
+   let quests = json.get("quests").ok_or(FetchError::Data)?;
+   if quests.kind() != sunbird::plugin::json::Kind::Array {
+      return Err(FetchError::Data);
+   }
+   let entries = quests.items();
    Ok(entries
       .iter()
       .enumerate()
@@ -493,6 +502,9 @@ fn open_board(quests: Vec<Quest>, view: QuestView) -> Result<(), String> {
    let filters = filters
       .try_into()
       .map_err(|_| "Could not build the quest filters".to_owned())?;
+   let generation = BOARD.with_borrow(|slot| {
+      slot.as_ref().map_or(0, |board| board.generation.wrapping_add(1))
+   });
    BOARD.set(Some(Board {
       _mounted: mounted,
       scroll,
@@ -501,7 +513,9 @@ fn open_board(quests: Vec<Quest>, view: QuestView) -> Result<(), String> {
       filters,
       view,
       quests,
+      generation,
    }));
+   defer(Hook::Root.into(), 0);
    Ok(())
 }
 
@@ -511,6 +525,7 @@ fn show_board(quests: Vec<Quest>, view: QuestView) -> Result<(), String> {
          let Some(board) = slot.as_mut() else {
             return Ok(());
          };
+         board.generation = board.generation.wrapping_add(1);
          board.quests = quests;
          board.view = view;
          rerender(board)
@@ -538,12 +553,16 @@ fn change_view(view: QuestView) {
 }
 
 async fn refresh_board() {
+   let started = BOARD.with_borrow(|slot| slot.as_ref().map(|board| board.generation));
    match fetch_quests().await {
       Ok(quests) => {
          let result = BOARD.with_borrow_mut(|slot| {
             let Some(board) = slot.as_mut() else {
                return Ok(());
             };
+            if Some(board.generation) != started {
+               return Ok(());
+            }
             board.quests = quests;
             rerender(board)
          });
@@ -685,6 +704,31 @@ impl Plugin for DiscordQuests {
          Hook::FilterAll => change_view(QuestView::All),
          Hook::Refresh => refresh_board().await,
          Hook::Root | Hook::QuestsCommand => {},
+      }
+   }
+
+   async fn deferred(tag: Hook, _id: u64) {
+      if tag != Hook::Root {
+         return;
+      }
+      loop {
+         let open = BOARD.with_borrow(|slot| slot.is_some());
+         if !open {
+            return;
+         }
+         let result = BOARD.with_borrow_mut(|slot| {
+            let Some(board) = slot.as_mut() else {
+               return Ok(());
+            };
+            rerender(board)
+         });
+         if let Err(error) = result {
+            write(
+               Level::Warn,
+               &format!("could not tick the quest board: {error}"),
+            );
+         }
+         sleep(60_000).await;
       }
    }
 }

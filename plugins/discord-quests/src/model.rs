@@ -343,6 +343,10 @@ pub fn parse_timestamp_ms(input: &str) -> Option<i64> {
    if date_parts.next().is_some() || !(1..=12).contains(&month) {
       return None;
    }
+   // Bound the year so `days_from_civil`'s multiplications cannot overflow.
+   if !(-9999..=9999).contains(&year) {
+      return None;
+   }
    if day == 0 || day > days_in_month(year, month) {
       return None;
    }
@@ -433,7 +437,7 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
    era * 146_097 + day_of_era - 719_468
 }
 
-pub fn select_quests<'a>(quests: &'a [Quest], view: QuestView, now_ms: u64) -> Vec<&'a Quest> {
+pub fn select_quests(quests: &[Quest], view: QuestView, now_ms: u64) -> Vec<&Quest> {
    let mut selected = quests
       .iter()
       .filter(|quest| {
@@ -505,7 +509,7 @@ pub fn summary_line(quests: &[Quest], now_ms: u64) -> String {
             && quest.status(now_ms) != Status::Expired
       })
       .map(|quest| quest.orb_total)
-      .sum::<u64>();
+      .fold(0_u64, u64::saturating_add);
    let active_label = if active == 1 { "quest" } else { "quests" };
    if orbs > 0 {
       format!("{active} active {active_label} · {ready} ready to claim · {orbs} Orbs listed")
