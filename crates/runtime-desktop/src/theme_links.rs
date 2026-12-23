@@ -213,6 +213,7 @@ mod tests {
 
    const URL: &str = "https://example.com/nord.theme.css";
    const FILE: &str = "nord.theme.css";
+   const NONE: [&str; 0] = [];
 
    fn css(version: &str) -> String {
       format!("/**\n * @name Nord\n * @version {version}\n */\n:root {{ --bg-primary: #282a36; }}")
@@ -242,12 +243,12 @@ mod tests {
       let themes = imported("version", Some(URL));
       for served in ["1.9.0", "1.8.9", "soon"] {
          let served = css(served).replace("282a36", "000000");
-         assert!(update(&themes, |_| Ok(served.clone().into_bytes())).is_empty());
+         assert_eq!(update(&themes, |_| Ok(served.clone().into_bytes())), NONE);
       }
       for served in ["<html></html>", "/** @version 2.0.0 */ body { color: red }"] {
-         assert!(update(&themes, |_| Ok(served.as_bytes().to_vec())).is_empty());
+         assert_eq!(update(&themes, |_| Ok(served.as_bytes().to_vec())), NONE);
       }
-      assert!(update(&themes, |_| Err("offline".to_owned())).is_empty());
+      assert_eq!(update(&themes, |_| Err("offline".to_owned())), NONE);
       assert_eq!(installed(&themes), css("1.9.0"));
 
       // Twice, as the link has to hold for the file the first one saved.
@@ -271,8 +272,11 @@ mod tests {
          fs::write(themes.join(FILE), &edited).unwrap();
          Ok(css("2.0.0").into_bytes())
       });
-      assert!(updated.is_empty());
-      assert!(update(&themes, |_| panic!("downloaded an edited theme")).is_empty());
+      assert_eq!(updated, NONE);
+      assert_eq!(
+         update(&themes, |_| panic!("downloaded an edited theme")),
+         NONE
+      );
       assert_eq!(installed(&themes), edited);
       done(&themes);
    }
@@ -284,21 +288,21 @@ mod tests {
          delete(&themes, FILE).unwrap();
          Ok(css("2.0.0").into_bytes())
       });
-      assert!(updated.is_empty());
+      assert_eq!(updated, NONE);
       assert!(!themes.join(FILE).exists());
-      assert!(read(&themes).is_empty());
+      assert_eq!(read(&themes), Links::new());
       done(&themes);
    }
 
    #[test]
    fn follows_only_the_https_link_it_came_from_last() {
       let themes = imported("local", Some("http://192.168.0.2/nord.theme.css"));
-      assert!(read(&themes).is_empty());
+      assert_eq!(read(&themes), Links::new());
       let theme = import::prepare(FILE, css("1.9.0").as_bytes()).unwrap();
       save(&themes, &theme, Some(URL)).unwrap();
       assert_eq!(read(&themes)[FILE].url, URL);
       save(&themes, &theme, None).unwrap();
-      assert!(read(&themes).is_empty());
+      assert_eq!(read(&themes), Links::new());
       done(&themes);
    }
 }
