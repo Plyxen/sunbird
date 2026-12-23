@@ -2,13 +2,13 @@
  * @name Link Test
  * @author Plyxen
  * @description Temporary, for trying theme updates. Not part of any pull request.
- * @version 1.0.0
+ * @version 1.1.0
  * @param accent color #ff8800
  */
 :root {
-  --background-base-low: #123a1c;
-  --background-base-lower: #123a1c;
-  --background-base-lowest: #123a1c;
-  --background-surface-high: #123a1c;
+  --background-base-low: #14264d;
+  --background-base-lower: #14264d;
+  --background-base-lowest: #14264d;
+  --background-surface-high: #14264d;
   --brand-500: var(--param-accent);
 }
