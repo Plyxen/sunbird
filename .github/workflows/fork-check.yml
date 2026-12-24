@@ -1,0 +1,25 @@
+# Temporary, on the fork's ci-hold-fix branch only. Not part of any pull request.
+name: fork check
+on:
+  push:
+    branches: [ci-hold-fix]
+permissions:
+  contents: read
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        do:
+          - clippy --locked -p phoenix-runtime -p phoenix-runtime-desktop --all-targets -- -D warnings
+          - test --locked -p phoenix-runtime-desktop
+          - test --locked -p phoenix-runtime
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy --no-self-update
+      - run: cargo +stable ${{ matrix.do }}
