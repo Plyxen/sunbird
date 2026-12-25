@@ -2464,6 +2464,13 @@ impl App {
       RECORDER.requests()
    }
 
+   /// The accounts the plugin named for its requests to Discord's API, in
+   /// order.
+   #[must_use]
+   pub fn asked_as(&self) -> Vec<u64> {
+      RECORDER.asked_as()
+   }
+
    /// Every request the plugin sent, to Discord's API and other sites, in
    /// order, for tests of what one carries.
    #[must_use]

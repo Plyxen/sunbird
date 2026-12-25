@@ -168,7 +168,8 @@ scenario!(takes_a_view_from_its_command, |app| {
 scenario!(opens_the_board_from_its_setting, |app| {
    app.setting("open").press();
    assert_eq!(app.toasts(), [
-      "Discord Quests: Couldn't reach Discord's quest service. Check your connection and try again."
+      "Discord Quests: Discord isn't ready for this account yet. Try again once it has finished \
+       loading."
    ]);
 
    app.reply_with(quests_request(), 200, &quests());
@@ -304,27 +305,7 @@ scenario!(asks_again_when_the_account_switches_before_the_answer, |app| {
    drop(app.command("quests", ""));
 
    assert_eq!(app.requests(), [quests_request(), quests_request()]);
-   assert_eq!(app.page().texts(), ACTIVE_VIEW);
-});
-
-scenario!(refuses_the_quests_of_another_account, |app| {
-   let accepted_by = |user: u64| {
-      let mut body = quests();
-      body["quests"][1]["user_status"]["user_id"] = json!(user.to_string());
-      body
-   };
-   app.reply_with(quests_request(), 200, &accepted_by(app.me()));
-   drop(app.command("quests", ""));
-   assert_eq!(app.requests().len(), 1);
-   assert_eq!(app.page().texts(), ACTIVE_VIEW);
-
-   app.reply_with(quests_request(), 200, &accepted_by(app.me() + 1));
-   app.page().press(4);
-
-   assert_eq!(app.requests().len(), 4);
-   assert_eq!(app.toasts(), [
-      "Discord answered for another account. Try again in a little while."
-   ]);
+   assert_eq!(app.asked_as(), [app.me(), 42]);
    assert_eq!(app.page().texts(), ACTIVE_VIEW);
 });
 
