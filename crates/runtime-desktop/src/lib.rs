@@ -5,6 +5,8 @@
 #![cfg(any(windows, target_os = "macos", target_os = "linux"))]
 
 mod accessories;
+#[cfg(any(x86_desktop, target_os = "macos"))]
+mod autoscroll;
 mod avatar_viewer;
 mod backdrop;
 mod badges;
@@ -44,6 +46,17 @@ mod edits;
 mod emoji;
 #[cfg(x86_desktop)]
 mod favorite_media;
+#[cfg(x86_desktop)]
+mod media_actions;
+/// Only x86 builds hook the favorite star the buttons sit beside.
+#[cfg(not(x86_desktop))]
+mod media_actions {
+   pub const fn active() -> bool {
+      false
+   }
+
+   pub const fn note_row(_message: u64, _event: *const std::ffi::c_void) {}
+}
 mod fetch;
 mod floating_panels;
 mod folder_column;
@@ -66,6 +79,7 @@ mod gpui_font;
 mod gpui_theme;
 mod headers;
 mod health;
+mod here_guild;
 mod holds;
 mod icon_packs;
 mod icons;
@@ -99,6 +113,8 @@ mod recovery;
 mod redraw;
 #[cfg(windows)]
 mod restart;
+#[cfg(x86_desktop)]
+mod role_colors;
 mod roles;
 mod rows;
 mod safe_mode;
@@ -119,6 +135,7 @@ mod stream;
 #[cfg(all(windows, x86_desktop))]
 mod stream_source;
 mod super_reactions;
+mod timestamps;
 #[cfg(target_os = "linux")]
 mod titlebar;
 mod toolbar;
@@ -198,6 +215,7 @@ use phoenix_runtime::{
    WasmCompletions,
    WasmDecorator,
    WasmGifAction,
+   WasmMediaAction,
    WasmTab,
    account::FrontAccount,
    discord::{
@@ -260,6 +278,7 @@ const fn panel_chrome(look: &FloatingPanelLook) -> floating_panels::Chrome {
       drag_anywhere: look.drag_anywhere,
       minimizable:   look.minimizable,
       closable:      look.closable,
+      close_outside: look.close_outside,
       max_height:    look.max_height,
       width:         look.width,
       min_width:     look.min_width,
@@ -561,6 +580,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    #[cfg(any(x86_desktop, target_os = "macos"))]
    feature("gpui_shortcuts", || gpui_shortcuts::install(&image, &ix));
    #[cfg(any(x86_desktop, target_os = "macos"))]
+   feature("autoscroll", || autoscroll::install(&image, &ix));
+   #[cfg(any(x86_desktop, target_os = "macos"))]
    feature("ctrl_enter", || ctrl_enter::install(&image, &ix));
    feature("modal_dismiss", || modal::install_dismiss(&ix));
    if X86_CODE {
@@ -595,6 +616,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("message_toolbar", || message_toolbar::install(&image, &ix));
    #[cfg(x86_desktop)]
    feature("message_folds", || folds::install(&image, &ix));
+   #[cfg(x86_desktop)]
+   feature("role_colors", || role_colors::install(&image, &ix));
    feature("profile_roles", || roles::install(&ix));
    feature("members", || members::install(&image, &ix));
    #[cfg(x86_desktop)]
@@ -602,6 +625,10 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("channels", || channels::install(&image, &ix));
    if let Some(header) = header {
       feature("headers", || headers::install(&image, header));
+      #[cfg(x86_desktop)]
+      feature("timeout_icon", || {
+         headers::install_timeout_icon(&image, &ix);
+      });
    } else {
       #[cfg(arm64_desktop)]
       feature("headers", || headers::arm64::install(&image, &ix));
@@ -613,6 +640,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("server_list", || server_list::install(&image, &ix));
    feature("dm_list", || dm_list::install(&image, &ix));
    feature("avatar_viewer", || avatar_viewer::install(&image, &ix));
+   feature("timestamps", || timestamps::install(&image, &ix));
    #[cfg(x86_desktop)]
    feature("favorite_media", || favorite_media::install(&image, &ix));
    feature("icons", || icons::install(&image, &ix));
@@ -712,9 +740,15 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
                // SAFETY: `found` is of this client, whose threads have not
                // started, and `hook` returns the trampoline.
                unsafe {
-                  phoenix_runtime::pending_delete::install(found, |target, detour| {
+                  phoenix_runtime::pending_delete::install(&found, |target, detour| {
                      hook::<usize>(&image, target, detour, "pending delete hook failed")
                   });
+                  #[cfg(all(windows, x86_desktop))]
+                  if let pending::Replay::Inline(sites) = &found.replay {
+                     phoenix_runtime::pending_delete::install_replay(sites, |site, detour| {
+                        hook_call::<usize>(&image, site, detour, "pending replay hook failed")
+                     });
+                  }
                }
             },
             Err(err) => {
@@ -1026,8 +1060,42 @@ impl Platform for Desktop {
       clients::only(user)
    }
 
+   fn account_store(&self, user: u64) -> Option<usize> {
+      clients::store_of(user)
+   }
+
+   #[cfg(any(x86_desktop, arm64_desktop))]
+   fn composes_as(&self, user: u64) -> bool {
+      clients::only(user) || clients::draws(composer::input::drawn_pane(), user)
+   }
+
    fn runs_account(&self, user: u64) -> bool {
       clients::runs(user)
+   }
+
+   fn signed_in(&self) -> Vec<u64> {
+      let Some(state) = phoenix_runtime::state() else {
+         return Vec::new();
+      };
+      let front = phoenix_runtime::account::current_user().filter(|&user| clients::runs(user));
+      let mut users = front.into_iter().collect::<Vec<_>>();
+      for user in phoenix_runtime::store::listed_accounts(&state.files_dir()) {
+         if !users.contains(&user) && clients::runs(user) {
+            users.push(user);
+         }
+      }
+      users
+   }
+
+   fn discord_as(
+      &self,
+      user: u64,
+      method: &str,
+      path: &str,
+      headers: Vec<(String, String)>,
+      body: Vec<u8>,
+   ) -> Result<Response, DiscordError> {
+      discord::send_as(user, method, path, headers, body)
    }
 
    fn mount_button(
@@ -1157,6 +1225,18 @@ impl Platform for Desktop {
 
    fn remove_shortcut(&self, id: u64) {
       shortcuts::release_wasm(id);
+   }
+
+   fn voice_status(&self) -> Result<(), UiRefusal> {
+      if elements::supports_voice_status() {
+         Ok(())
+      } else {
+         Err(UiRefusal::NotFoundInThisBuild)
+      }
+   }
+
+   fn show_voice_status(&self, id: u64, text: Option<&str>) {
+      elements::voice_status(id, text);
    }
 
    #[cfg(target_os = "windows")]
@@ -1368,7 +1448,9 @@ impl Platform for Desktop {
          Tweak::UnlockStreamQuality => Hold::StreamQuality,
          Tweak::WheelLineHeight => Hold::WheelLineHeight,
          Tweak::NativeTitlebar => Hold::NativeTitlebar,
+         Tweak::MiddleClickAutoscroll => Hold::Autoscroll,
          Tweak::NoAnimationMessageFade => Hold::NoMessageFade,
+         Tweak::RoleColors(place) => Hold::RoleColors(place),
          Tweak::CtrlEnterSend => Hold::CtrlEnterSend,
          Tweak::GifPaste => Hold::GifPaste,
          Tweak::PlainFolderIcons => Hold::PlainFolders,
@@ -1451,13 +1533,19 @@ impl Platform for Desktop {
       #[cfg(not(any(x86_desktop, arm64_desktop)))]
       let drawn = None::<u64>;
       let meta = |key| store::meta(&database, key).ok().flatten();
+      let channel = drawn.map(|channel| channel.to_string()).or_else(|| {
+         meta("selected")
+            .and_then(|raw| serde_json::from_str::<Selected>(&raw).ok())
+            .map(|selected| selected.channel_id)
+      });
+      let guild = channel
+         .as_deref()
+         .and_then(|channel| channel.parse::<u64>().ok())
+         .and_then(|channel| here_guild::guild(&database, channel))
+         .map(|guild| guild.to_string());
       Here {
-         channel: drawn.map(|channel| channel.to_string()).or_else(|| {
-            meta("selected")
-               .and_then(|raw| serde_json::from_str::<Selected>(&raw).ok())
-               .map(|selected| selected.channel_id)
-         }),
-         guild:   None,
+         channel,
+         guild,
          me:      meta("me")
             .and_then(|raw| serde_json::from_str::<Me>(&raw).ok())
             .map(|me| me.id),
@@ -1482,6 +1570,11 @@ impl Platform for Desktop {
    #[cfg(not(any(x86_desktop, target_os = "macos")))]
    fn start_gesture(&self, _message: u64, _gesture: Gesture) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   fn record_voice(&self, channel: u64) -> Result<(), UiRefusal> {
+      double_click::pane::queue_voice(channel)
    }
 
    fn double_taps(&self, on: bool) -> Result<(), UiRefusal> {
@@ -1571,11 +1664,17 @@ impl Platform for Desktop {
             looks::set_fonts(owner, main, mono);
             Ok(())
          },
+         Look::Timestamps(formats) => {
+            timestamps::set(id, formats.clone())
+               .then_some(())
+               .ok_or_else(|| LookError::Failed("message timestamps aren't found".to_owned()))
+         },
       }
    }
 
    fn drop_look(&self, id: u64) {
       looks::release(&looks::Owner::Wasm(id));
+      timestamps::release(id);
    }
 
    fn open_themes_folder(&self) -> Result<(), LookError> {
@@ -1680,6 +1779,7 @@ impl Platform for Desktop {
    }
 
    fn gateway(&self, store: *mut c_void) {
+      clients::note_store(store.addr());
       // SAFETY: every registry handler takes the store state first, and this
       // runs inside one.
       unsafe { staff::apply(store) };
@@ -1711,6 +1811,7 @@ impl Platform for Desktop {
          on_reload_all:    Some(Arc::new(phoenix_runtime::reload_all)),
          on_check_updates: Some(Arc::new(phoenix_runtime::update::check_now)),
          on_safe_restart:  Some(Arc::new(safe_mode::restart_without_plugins)),
+         show_icon:        config::load().tray_icon,
       });
       if let Some(reason) = safe_mode::reason() {
          let why = match reason {
@@ -1746,7 +1847,7 @@ impl Platform for Desktop {
       let config = config::load();
       if config.auto_update {
          std::thread::spawn(|| {
-            phoenix_runtime::update::check_and_notify();
+            phoenix_runtime::update::check_and_apply_plugins();
             recovery::refresh_launcher();
          });
       }
@@ -2101,7 +2202,8 @@ impl Platform for Desktop {
    }
 
    fn supports_decoration(&self, decoration: Decoration) -> Result<(), UiRefusal> {
-      if decoration == Decoration::MessageEdits
+      if decoration == Decoration::TimeoutTooltip && !headers::has_timeout_icon()
+         || decoration == Decoration::MessageEdits
             && !(edits::installed() && accessories::tints_body())
          || decoration == Decoration::MessageToolbar
             && !context_menu::supports(MenuTarget::MessageToolbar)
@@ -2129,6 +2231,23 @@ impl Platform for Desktop {
 
    fn gif_action_removed(&self, action: &WasmGifAction) {
       gif_menu::removed(action.id);
+   }
+
+   fn media_action_added(&self, action: &WasmMediaAction) -> Result<(), UiRefusal> {
+      #[cfg(x86_desktop)]
+      return media_actions::added(action);
+      #[cfg(not(x86_desktop))]
+      {
+         let _ = action;
+         Err(UiRefusal::NotFoundInThisBuild)
+      }
+   }
+
+   fn media_action_removed(&self, action: &WasmMediaAction) {
+      #[cfg(x86_desktop)]
+      media_actions::removed(action.id);
+      #[cfg(not(x86_desktop))]
+      let _ = action;
    }
 
    fn completions_added(&self, rows: WasmCompletions) -> Result<(), UiRefusal> {
@@ -2195,6 +2314,7 @@ fn redecorate(decoration: Decoration, id: Option<u64>) {
       Decoration::MessageContent
       | Decoration::MessageHeader
       | Decoration::MessageMark
+      | Decoration::TimeoutTooltip
       | Decoration::MessageContentMarkup
       | Decoration::MessageText
       | Decoration::MessageEdits

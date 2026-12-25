@@ -12,6 +12,7 @@ use std::sync::{
 
 use phoenix_runtime::{
    FolderAct,
+   RoleColorPlace,
    RowLook,
 };
 
@@ -72,8 +73,10 @@ pub enum Hold {
    Spotify(Tweak),
    SpotifyPremium,
    WheelLineHeight,
+   Autoscroll,
    NativeTitlebar,
    NoMessageFade,
+   RoleColors(RoleColorPlace),
    CtrlEnterSend,
    GifPaste,
    PlainFolders,
@@ -114,8 +117,14 @@ impl Hold {
          Self::Spotify(_) => "Spotify",
          Self::SpotifyPremium => "Spotify profile",
          Self::WheelLineHeight => "scroll wheel",
+         Self::Autoscroll => "middle-click scrolling",
          Self::NativeTitlebar => "titlebar",
          Self::NoMessageFade => "message fade",
+         Self::RoleColors(RoleColorPlace::Mentions) => "mention role colors",
+         Self::RoleColors(RoleColorPlace::MemberList) => "member list role colors",
+         Self::RoleColors(RoleColorPlace::VoiceUsers) => "voice user role colors",
+         Self::RoleColors(RoleColorPlace::Reactors) => "reactor role colors",
+         Self::RoleColors(RoleColorPlace::PollVoters) => "poll voter role colors",
          Self::CtrlEnterSend => "message box keys",
          Self::GifPaste => "GIF picker",
          Self::PlainFolders => "server folders",
@@ -186,6 +195,10 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::WheelLineHeight => wheel::acquire(),
       #[cfg(not(all(target_os = "linux", x86_desktop)))]
       Hold::WheelLineHeight => false,
+      #[cfg(any(x86_desktop, target_os = "macos"))]
+      Hold::Autoscroll => crate::autoscroll::acquire(),
+      #[cfg(not(any(x86_desktop, target_os = "macos")))]
+      Hold::Autoscroll => false,
       #[cfg(target_os = "linux")]
       Hold::NativeTitlebar => crate::titlebar::ready(),
       #[cfg(not(target_os = "linux"))]
@@ -194,6 +207,10 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::NoMessageFade => crate::message_fade::ready(),
       #[cfg(not(x86_desktop))]
       Hold::NoMessageFade => false,
+      #[cfg(x86_desktop)]
+      Hold::RoleColors(place) => crate::role_colors::ready(place),
+      #[cfg(not(x86_desktop))]
+      Hold::RoleColors(_) => false,
       #[cfg(any(x86_desktop, target_os = "macos"))]
       Hold::CtrlEnterSend => crate::ctrl_enter::ready(),
       #[cfg(not(any(x86_desktop, target_os = "macos")))]
@@ -272,6 +289,10 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          Hold::WheelLineHeight => wheel::release(),
          #[cfg(not(all(target_os = "linux", x86_desktop)))]
          Hold::WheelLineHeight => {},
+         #[cfg(any(x86_desktop, target_os = "macos"))]
+         Hold::Autoscroll => crate::autoscroll::release(),
+         #[cfg(not(any(x86_desktop, target_os = "macos")))]
+         Hold::Autoscroll => {},
          Hold::HiddenGift => {
             composer::hide_gift(false);
          },
@@ -282,6 +303,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          | Hold::FolderColumn
          | Hold::HorizontalServers(_)
          | Hold::NoMessageFade
+         | Hold::RoleColors(_)
          | Hold::NoDeleteConfirm
          | Hold::NativeTitlebar
          | Hold::CtrlEnterSend
@@ -357,6 +379,10 @@ fn apply(held: &[Held]) {
    crate::gif_paste::enable(held.iter().any(|entry| entry.hold == Hold::GifPaste));
    crate::folder_toggle::set(held.iter().filter_map(|entry| {
       if let Hold::Folders(act) = entry.hold { Some(act) } else { None }
+   }));
+   #[cfg(x86_desktop)]
+   crate::role_colors::show(held.iter().filter_map(|entry| {
+      if let Hold::RoleColors(place) = entry.hold { Some(place) } else { None }
    }));
    folder_icons::show_plain(held.iter().any(|entry| entry.hold == Hold::PlainFolders));
    stream::unlock(held.iter().any(|entry| entry.hold == Hold::StreamQuality));

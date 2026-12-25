@@ -54,6 +54,7 @@ use phoenix_runtime::{
       },
       checked_icon,
       granted,
+      messages::cancel_on_error,
       restart_budget,
    },
    permissions::{
@@ -247,11 +248,13 @@ fn parse_rendered(
          icons: Vec::new(),
          side: Side::Start,
          header: accessories::Header::No,
+         timeout: None,
          markup: None,
          edits: Vec::new(),
          row: None,
          bare: false,
          gray: false,
+         owner: None,
       });
    }
    if let Some(obj) = value.as_object() {
@@ -287,15 +290,17 @@ fn parse_rendered(
          text,
          color,
          tint,
-         text_color,
+         text_color: text_color.map(|rgb| accessories::BodyColor::Mix(rgb, [None; 2])),
          icons,
          side: Side::Start,
          header: accessories::Header::No,
+         timeout: None,
          markup,
          edits: Vec::new(),
          row: None,
          bare: false,
          gray: false,
+         owner: None,
       });
    }
    None
@@ -1745,6 +1750,7 @@ struct AskedChrome {
    drag_anywhere: Option<bool>,
    minimizable:   Option<bool>,
    closable:      Option<bool>,
+   close_outside: Option<bool>,
    max_height:    Option<PanelHeight>,
    width:         Option<PanelWidth>,
    min_width:     Option<f32>,
@@ -1759,6 +1765,7 @@ impl AskedChrome {
          drag_anywhere: self.drag_anywhere.unwrap_or(was.drag_anywhere),
          minimizable:   self.minimizable.unwrap_or(was.minimizable),
          closable:      self.closable.unwrap_or(was.closable),
+         close_outside: self.close_outside.unwrap_or(was.close_outside),
          max_height:    self.max_height.unwrap_or(was.max_height),
          width:         self.width.unwrap_or(was.width),
          min_width:     self.min_width.or(was.min_width),
@@ -1803,6 +1810,7 @@ fn asked_chrome(options: &Object<'_>) -> rquickjs::Result<AskedChrome> {
       drag_anywhere: drag.map(|drag| drag == "panel"),
       minimizable:   options.get::<_, Option<bool>>("minimizable")?,
       closable:      options.get::<_, Option<bool>>("closable")?,
+      close_outside: options.get::<_, Option<bool>>("dismissOnOutsidePress")?,
       max_height:    match options.get::<_, Option<Value<'_>>>("maxHeight")? {
          // "fit" is as tall as its sections, a number is that many pixels.
          Some(height) if fits(&height)? => Some(PanelHeight::Fit),
@@ -3657,7 +3665,9 @@ pub fn desktop_patch_api<'js>(
       "onSend",
       Function::new(
          ctx.clone(),
-         move |ctx: Ctx<'js>, function: Function<'js>| on_send(&ctx, &name, function),
+         move |ctx: Ctx<'js>, function: Function<'js>, options: Opt<Value<'js>>| {
+            on_send(&ctx, &name, function, cancel_on_error(&options)?)
+         },
       )?,
    )?;
    let name = plugin.to_owned();
@@ -4255,6 +4265,7 @@ pub fn on_send<'js>(
    ctx: &Ctx<'js>,
    plugin: &str,
    function: Function<'js>,
+   required: bool,
 ) -> rquickjs::Result<Function<'js>> {
    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -4265,7 +4276,7 @@ pub fn on_send<'js>(
    registry
       .interceptors
       .borrow_mut()
-      .push((id, plugin.to_owned(), function));
+      .push((id, plugin.to_owned(), function, required));
    drop(registry);
    Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
       if let Some(registry) = ctx.userdata::<Registry<'js>>() {

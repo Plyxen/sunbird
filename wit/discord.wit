@@ -60,6 +60,12 @@ interface discord {
    resource interceptor;
 
    get: async func(path: string) -> result<response, request-error>;
+   /// Every account a Discord client runs signed in as now, the one in front first. Desktop keeps
+   /// several connected; phones list the signed-in account alone.
+   signed-in: func() -> list<snowflake>;
+   /// `get` as `user`, one of `signed-in`, in front or not. Desktop only: elsewhere an account
+   /// not in front gets `no-session-yet`, as does one Discord has sent no request for yet.
+   get-as: async func(user: snowflake, path: string) -> result<response, request-error>;
 
    /// A GIF in the signed-in account's favorites.
    record favorite-gif {
@@ -135,6 +141,8 @@ interface discord-write {
    }
 
    send: async func(request: write) -> result<response, request-error>;
+   /// `send` as `user`, like `discord.get-as`.
+   send-as: async func(user: snowflake, request: write) -> result<response, request-error>;
    /// Always an error: Discord 2.0.101321 removed the client's named commands. Kept so plugins
    /// built with it still load.
    command: async func(name: string, args: string) -> result<string, string>;
@@ -168,6 +176,16 @@ interface discord-write {
    authorize: async func(client-id: snowflake, redirect-uri: string, scopes: list<string>) -> result<string, string>;
    intercept-requests: func(tag: u32, route: route) -> interceptor;
    intercept-responses: func(tag: u32, route: route) -> interceptor;
+   /// Called from `discord-write-handler.on-request`, holds the request back until the plugin
+   /// calls `release-request(token)`, so it can do async work, like a translation, before the
+   /// request goes out. The hooks after the one that holds it are not asked. False where the
+   /// request cannot be held, like outside `on-request` or while a JavaScript plugin hooks the
+   /// same request; it goes on then.
+   hold-request: func(token: u64) -> bool;
+   /// Lets go of a request held with `hold-request(token)`: with `body`, the request goes out
+   /// with it, else as it was. A request no one lets go of within 60 seconds goes out
+   /// as the hooks before the holding one left it.
+   release-request: func(token: u64, body: option<string>);
 }
 
 interface discord-write-handler {
