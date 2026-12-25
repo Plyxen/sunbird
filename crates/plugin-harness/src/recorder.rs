@@ -867,7 +867,7 @@ impl Platform for Recorder {
       if front != user {
          return Err(DiscordError::NoSession);
       }
-      self.discord(method, path, headers, body)
+      Platform::discord(self, method, path, headers, body)
    }
 
    fn voice(&self, action: VoiceAction) -> Result<(), DiscordError> {
