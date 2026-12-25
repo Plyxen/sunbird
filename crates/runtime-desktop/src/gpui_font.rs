@@ -48,11 +48,14 @@ fn put(
    before != families
 }
 
-/// Sets both families, `""` keeping Discord's.
+/// Sets both families, `""` keeping Discord's. The flush a change asks for
+/// makes Discord look its fonts up again.
 pub fn set(main: &str, mono: &str) {
    let main = crate::gpui::intern_str(main.trim());
    let mono = crate::gpui::intern_str(mono.trim());
-   put(&FONTS, (main, mono));
+   if put(&FONTS, (main, mono)) {
+      crate::mana_theme::request_apply();
+   }
 }
 
 pub fn clear() {
