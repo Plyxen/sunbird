@@ -1,4 +1,6 @@
 # Temporary, on the fork's ci-quests branch only. Not part of any pull request.
+# Builds the Windows loader, the injector and the plugin from this branch, so
+# the plugin can be run in a real Discord without a Rust toolchain on that PC.
 name: fork check
 on:
   push:
@@ -6,31 +8,35 @@ on:
 permissions:
   contents: read
 jobs:
-  plugin-lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+  windows-build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      # As nix/release.nix builds it: static CRT, and marked a prerelease build.
+      RUSTFLAGS: -C target-feature=+crt-static
+      SUNBIRD_PRERELEASE: ${{ github.run_number }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install nightly-2026-11-20 --profile minimal --component rust-src,rustfmt,clippy --target wasm32-unknown-unknown --no-self-update
-      - name: formatting of the changed plugin files
-        run: rustfmt +nightly-2026-11-20 --edition 2024 --check plugins/discord-quests/src/plugin.rs plugins/discord-quests/src/model.rs
-      - name: clippy on the plugin
-        working-directory: plugins
-        run: cargo clippy --locked -p discord-quests -- -D warnings
-  harness-lint:
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - run: cargo +stable build --locked --release -p phoenix-loader -p phoenix-inject
+      - name: what was built
+        shell: bash
+        run: |
+          sha256sum target/release/phoenix.dll target/release/phoenix-inject.exe
+          git log -1 --format='%H %s'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sunbird-quests-test
+          path: |
+            target/release/phoenix.dll
+            target/release/phoenix-inject.exe
+          retention-days: 7
+          if-no-files-found: error
+  plugin-build:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal --component clippy --no-self-update
-      - run: cargo +stable clippy --locked -p plugin-harness --all-targets -- -D warnings -A clippy::ifs_as_logical_ops
-  plugin-tests:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,23 +50,15 @@ jobs:
           echo "$RUNNER_TEMP/binaryen-$v/bin" >> "$GITHUB_PATH"
           rustup toolchain install stable --profile minimal --no-self-update
           rustup toolchain install nightly-2026-11-20 --profile minimal --component rust-src --target wasm32-unknown-unknown --no-self-update
-      - name: build the stand-in, sigscan and plugin-pack
-        run: cargo +stable build --locked --release -p stand-in -p sigscan -p plugin-pack
-      - name: events, plugin and test binary
+      - run: cargo +stable build --locked --release -p plugin-pack
+      - name: plugin
         run: |
           mkdir -p "$RUNNER_TEMP/plugins"
-          sh scripts/check-discord.sh linux-x86_64 target/release/sigscan "$RUNNER_TEMP/distro" "$RUNNER_TEMP/ev" > "$RUNNER_TEMP/ev.log" 2>&1 & a=$!
-          target/release/plugin-pack --dev plugins/discord-quests --out "$RUNNER_TEMP/plugins/" > /dev/null & b=$!
-          cargo +stable test --locked -p plugin-harness --test plugins --no-run & c=$!
-          wait $a || { tail -20 "$RUNNER_TEMP/ev.log"; exit 1; }
-          wait $b; wait $c
-          ls "$RUNNER_TEMP/ev" "$RUNNER_TEMP/plugins"
-      - name: discord-quests scenarios on each pinned build
-        run: |
-          for ev in "$RUNNER_TEMP"/ev/*.events; do
-            echo "== Discord $(basename "$ev" .events)"
-            rm -rf "$RUNNER_TEMP/events"; mkdir "$RUNNER_TEMP/events"
-            cp "$ev" "$RUNNER_TEMP/events/linux.events"
-            SUNBIRD_STAND_IN="$PWD/target/release/libstand_in.so" SUNBIRD_EVENTS="$RUNNER_TEMP/events" SUNBIRD_PLUGINS="$RUNNER_TEMP/plugins" \
-              cargo +stable test --locked -p plugin-harness --test plugins -- discord_quests
-          done
+          target/release/plugin-pack plugins/discord-quests --out "$RUNNER_TEMP/plugins/"
+          sha256sum "$RUNNER_TEMP"/plugins/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: quests-plugin-test
+          path: ${{ runner.temp }}/plugins/*
+          retention-days: 7
+          if-no-files-found: error
