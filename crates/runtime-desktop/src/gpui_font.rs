@@ -797,7 +797,12 @@ mod hook {
       });
       let Some((add, buffer)) = buffer else {
          fonts.clear();
-         return Handed::Nothing;
+         if add.is_none() {
+            return Handed::Nothing;
+         }
+         // The next flush hands over none, which takes no buffer.
+         STALE.store(true, Ordering::Release);
+         return Handed::Later;
       };
       let count = fonts.len();
       for (index, font) in fonts.drain(..).enumerate() {
@@ -816,8 +821,13 @@ mod hook {
       let error = unsafe { add(system as *const u8, &raw mut list) };
       if !error.is_null() {
          // The `anyhow::Error` is left alone: its vtable is Discord's.
-         log::warn!("desktop fonts: Discord's text system refused a theme's font files");
-         return Handed::Nothing;
+         log::warn!("desktop fonts: Discord's text system refused {count} font files");
+         if count == 0 {
+            return Handed::Nothing;
+         }
+         // It forgot no font then. The next flush asks again without the files.
+         STALE.store(true, Ordering::Release);
+         return Handed::Later;
       }
       if count > 0 {
          log::info!("desktop fonts: handed {count} font files to the text system");
