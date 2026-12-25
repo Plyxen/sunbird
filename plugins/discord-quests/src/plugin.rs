@@ -17,7 +17,10 @@ use sunbird::plugin::{
       Outcome,
       declare_command,
    },
-   discord::get,
+   discord::{
+      RequestError,
+      get_as,
+   },
    host::{
       current_user,
       defer,
@@ -73,9 +76,6 @@ use crate::model::{
 
 const QUEST_PATH: &str = "/quests/@me";
 const PAGE_TITLE: &str = "Discord Quests";
-/// How often the quests are asked for before the board gives up on an answer
-/// for the account in front.
-const FETCH_TRIES: usize = 3;
 const VIEWS: [QuestView; 4] = [
    QuestView::Active,
    QuestView::Ready,
@@ -102,7 +102,7 @@ struct Board {
    filters:     [(QuestView, Node); 4],
    view:        QuestView,
    /// The account the quests belong to.
-   account:     Option<u64>,
+   account:     u64,
    quests:      Vec<Quest>,
    generation:  u64,
    /// Counts Refresh presses, so only the newest one writes its result.
@@ -118,8 +118,6 @@ thread_local! {
    /// The request to open the board that is still waiting for its quests.
    static OPENING: Cell<Option<u64>> = const { Cell::new(None) };
    static LAST_ID: Cell<u64> = const { Cell::new(0) };
-   /// How many account switches the plugin was told of.
-   static SWITCHES: Cell<u64> = const { Cell::new(0) };
 }
 
 /// A number no board or request to open one had before.
@@ -134,8 +132,8 @@ enum FetchError {
    Request,
    Http(u16),
    Data,
-   /// Every answer was for another account than the one in front.
-   Account,
+   /// The client can't ask as the account in front yet.
+   Session,
 }
 
 impl FetchError {
@@ -162,8 +160,9 @@ impl FetchError {
          Self::Data => {
             "Discord returned quest data in a format this plugin doesn't understand.".to_owned()
          },
-         Self::Account => {
-            "Discord answered for another account. Try again in a little while.".to_owned()
+         Self::Session => {
+            "Discord isn't ready for this account yet. Try again once it has finished loading."
+               .to_owned()
          },
       }
    }
@@ -202,12 +201,14 @@ fn non_empty_number(value: Option<f64>) -> Option<f64> {
    value.filter(|number| number.is_finite() && *number > 0.0)
 }
 
-/// The quests Discord lists, and the account they belong to when one of them
-/// was accepted, since only an accepted quest names its user.
-async fn fetch_quests() -> Result<(Vec<Quest>, Option<u64>), FetchError> {
-   let response = get(QUEST_PATH.to_owned())
-      .await
-      .map_err(|_| FetchError::Request)?;
+/// The quests Discord lists for the account `user`.
+async fn fetch_quests(user: u64) -> Result<Vec<Quest>, FetchError> {
+   let response = get_as(user, QUEST_PATH.to_owned()).await.map_err(|error| {
+      match error {
+         RequestError::NoSessionYet => FetchError::Session,
+         _ => FetchError::Request,
+      }
+   })?;
    if !(200..300).contains(&response.status) {
       return Err(FetchError::Http(response.status));
    }
@@ -216,38 +217,24 @@ async fn fetch_quests() -> Result<(Vec<Quest>, Option<u64>), FetchError> {
    if quests.kind() != sunbird::plugin::json::Kind::Array {
       return Err(FetchError::Data);
    }
-   let entries = quests.items();
-   let owner = entries.iter().find_map(|entry| {
-      first_value(entry, &[&["user_status", "user_id"], &[
-         "userStatus",
-         "userId",
-      ]])?
-      .unsigned()
-   });
-   let quests = entries
+   Ok(quests
+      .items()
       .iter()
       .enumerate()
       .map(|(index, entry)| parse_quest(entry, index))
-      .collect();
-   Ok((quests, owner))
+      .collect())
 }
 
-/// The quests of the account in front, and that account. It asks again when
-/// the answer is another account's, or when another account came to the front
-/// before it, even if the first one is back by then.
-async fn fetch_front_quests() -> (Option<u64>, Result<Vec<Quest>, FetchError>) {
-   for _ in 0..FETCH_TRIES {
-      let account = current_user();
-      let switches = SWITCHES.get();
-      let answer = fetch_quests().await;
-      let switched = current_user() != account || SWITCHES.get() != switches;
-      let owner = answer.as_ref().ok().and_then(|(_, owner)| *owner);
-      let foreign = owner.is_some() && account.is_some() && owner != account;
-      if !switched && !foreign {
-         return (account, answer.map(|(quests, _)| quests));
+/// The account in front and its quests, asked for again when another account
+/// came to the front before the answer.
+async fn fetch_front_quests() -> Result<(u64, Vec<Quest>), FetchError> {
+   loop {
+      let account = current_user().ok_or(FetchError::Session)?;
+      let answer = fetch_quests(account).await;
+      if current_user() == Some(account) {
+         return answer.map(|quests| (account, quests));
       }
    }
-   (current_user(), Err(FetchError::Account))
 }
 
 fn parse_quest(entry: &Value, index: usize) -> Quest {
@@ -522,7 +509,7 @@ fn rerender(board: &mut Board) -> Result<(), String> {
    Ok(())
 }
 
-fn open_board(account: Option<u64>, quests: Vec<Quest>, view: QuestView) -> Result<(), String> {
+fn open_board(account: u64, quests: Vec<Quest>, view: QuestView) -> Result<(), String> {
    let now_ms = now();
    let root = Node::create(
       Hook::Root.into(),
@@ -611,7 +598,7 @@ fn open_board(account: Option<u64>, quests: Vec<Quest>, view: QuestView) -> Resu
    Ok(())
 }
 
-fn show_board(account: Option<u64>, quests: Vec<Quest>, view: QuestView) -> Result<(), String> {
+fn show_board(account: u64, quests: Vec<Quest>, view: QuestView) -> Result<(), String> {
    let same_account =
       BOARD.with_borrow(|slot| slot.as_ref().is_some_and(|board| board.account == account));
    if same_account {
@@ -659,7 +646,7 @@ async fn refresh_board() {
          (board.lifetime, board.generation, board.refresh_seq)
       })
    });
-   let (account, quests) = fetch_front_quests().await;
+   let fetched = fetch_front_quests().await;
    let now = BOARD.with_borrow(|slot| {
       slot
          .as_ref()
@@ -668,8 +655,8 @@ async fn refresh_board() {
    if now != started {
       return;
    }
-   match quests {
-      Ok(quests) => {
+   match fetched {
+      Ok((account, quests)) => {
          let Some(view) = BOARD.with_borrow(|slot| slot.as_ref().map(|board| board.view)) else {
             return;
          };
@@ -727,14 +714,14 @@ fn chosen_view(invocation: &Invocation) -> QuestView {
 async fn open_from_entry(view: QuestView) -> Outcome {
    let request = fresh_id();
    OPENING.set(Some(request));
-   let (account, quests) = fetch_front_quests().await;
+   let fetched = fetch_front_quests().await;
    if OPENING.get() != Some(request) {
       // The board was asked for again meanwhile, and that request shows it.
       return Outcome::None;
    }
    OPENING.set(None);
-   match quests {
-      Ok(quests) => {
+   match fetched {
+      Ok((account, quests)) => {
          let count = quests.len();
          match show_board(account, quests, view) {
             Ok(()) => {
@@ -796,11 +783,10 @@ impl Plugin for DiscordQuests {
    }
 
    async fn account_switched(user: u64) {
-      SWITCHES.set(SWITCHES.get().wrapping_add(1));
       // Closes a board with the account before's quests, and opens it again
       // as `user` unless a request to open it is waiting already.
       let closed = BOARD
-         .with_borrow_mut(|slot| slot.take_if(|board| board.account != Some(user)))
+         .with_borrow_mut(|slot| slot.take_if(|board| board.account != user))
          .map(|board| board.view);
       if let Some(view) = closed
          && OPENING.get().is_none()

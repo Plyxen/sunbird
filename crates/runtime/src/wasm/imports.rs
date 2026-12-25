@@ -841,8 +841,9 @@ impl rewrite::Host for Guest {
       json: String,
    ) -> Result<(), gateway::GatewayError> {
       let target = Destination {
-         front: target.front,
-         store: target.store,
+         front:  target.front,
+         store:  target.store,
+         behind: false,
       };
       if !target.active() {
          return Err(gateway::GatewayError::TooLate);
@@ -1128,7 +1129,7 @@ pub fn before(event: EventId, name: &str, json: &str) -> Rewritten {
       }
       lock(&current).changed = false;
       let lease = Lease::new(&current, true);
-      let verdict = session.blocking(async |accessor, exports| {
+      let verdict = session.blocking(name, async |accessor, exports| {
          let Some(handler) = exports.rewrite.as_ref() else {
             return Ok(Verdict::Keep);
          };
@@ -1352,12 +1353,17 @@ impl messages::Host for Guest {
       let Some(channel) = place.channel.map(|id| id.to_string()) else {
          return Ok(None);
       };
-      // A composer has no source gateway event to identify a store among several.
-      let Some(front) = crate::account::current_user() else {
+      let Some((front, platform)) = crate::account::current_user().zip(crate::platform()) else {
          return Ok(None);
       };
-      let target = Destination { front, store: None };
-      if !target.active() {
+      // A composer has no source event, so the account in front names the
+      // store.
+      let target = Destination {
+         front,
+         store: None,
+         behind: false,
+      };
+      if !target.active() || !platform.composes_as(front) {
          return Ok(None);
       }
       let guild = place.guild.map(|id| id.to_string());
@@ -1371,7 +1377,10 @@ impl messages::Host for Guest {
          return Ok(None);
       };
       Ok(Some(self.table.push(LocalMessage {
-         target,
+         target: Destination {
+            behind: true,
+            ..target
+         },
          channel,
          id,
       })?))
@@ -1475,7 +1484,7 @@ pub fn on_send(text: String, channel: Option<&str>) -> Option<String> {
          continue;
       };
       let input = current.clone();
-      let verdict = session.blocking(async |accessor, exports| {
+      let verdict = session.blocking("message send", async |accessor, exports| {
          let Some(handler) = exports.messages.as_ref() else {
             return Ok(SendVerdict::Keep);
          };
@@ -1548,7 +1557,7 @@ pub(crate) fn intercept_gateway_send(hooks: &[WasmSend], op: u32, frame: &str) -
          continue;
       }
       let d = fields.get("d").map_or("null", |d| d.get()).to_owned();
-      let verdict = session.blocking(async |accessor, exports| {
+      let verdict = session.blocking("gateway send", async |accessor, exports| {
          let Some(handler) = exports.gateway_send.as_ref() else {
             return Ok(FrameVerdict::Keep);
          };
@@ -1679,6 +1688,10 @@ impl discord::Host for Guest {
          sound:  share.sound,
       })
    }
+
+   fn signed_in(&mut self) -> Vec<u64> {
+      crate::platform().map_or_default(crate::Platform::signed_in)
+   }
 }
 
 fn share_source(source: crate::ShareSource) -> discord::ShareSource {
@@ -1711,6 +1724,147 @@ impl discord_write::Host for Guest {
    ) -> wasmtime::Result<Resource<Interceptor>> {
       self.watch(tag, route, false, true)
    }
+
+   fn hold_request(&mut self, token: u64) -> bool {
+      if matches!(self.hold, HoldAsk::Closed) {
+         return false;
+      }
+      if let HoldAsk::Asked(before) = self.hold
+         && let Some(held) = take_held(&mut lock(&HELD), &self.session, before)
+      {
+         held.let_go();
+      }
+      self.hold = HoldAsk::Asked(token);
+      true
+   }
+
+   fn release_request(&mut self, token: u64, body: Option<String>) {
+      let held = take_held(&mut lock(&HELD), &self.session, token);
+      if matches!(self.hold, HoldAsk::Asked(asked) if asked == token) {
+         // Let go of in the `on-request` that held it, before it is kept. A
+         // request the token held before goes too, as when it is held again.
+         self.hold = HoldAsk::Released(body);
+         if let Some(held) = held {
+            held.let_go();
+         }
+         return;
+      }
+      let Some(held) = held else {
+         return;
+      };
+      match body {
+         Some(text) if adds_foreign(&self.plugin, &held.body, &text) => {
+            log::warn!(
+               "[{}] released a request adding a foreign host, sent as it was",
+               self.plugin.name
+            );
+            held.let_go();
+         },
+         Some(text) => held.verdict.settle(RequestAction::Replace(text.into_bytes())),
+         None => held.let_go(),
+      }
+   }
+}
+
+/// Whether the `on-request` running now may hold its request, the token the
+/// plugin held it under, and the body it let go of it with before returning.
+pub enum HoldAsk {
+   Closed,
+   Open,
+   Asked(u64),
+   Released(Option<String>),
+}
+
+/// A request a plugin's `on-request` held back, until it calls
+/// `release-request` with `token`.
+struct HeldRequest {
+   /// The session that held it, the only one that may let go of it.
+   session: Weak<Session>,
+   token:   u64,
+   /// The body as the hooks before the holding one left it.
+   body:    Vec<u8>,
+   /// Whether those hooks changed it.
+   changed: bool,
+   verdict: Arc<crate::discord::Verdict>,
+}
+
+impl HeldRequest {
+   /// Sends the request as the hooks before the holding one left it.
+   fn let_go(self) {
+      self.verdict.settle(if self.changed {
+         RequestAction::Replace(self.body)
+      } else {
+         RequestAction::Pass
+      });
+   }
+}
+
+static HELD: Mutex<Vec<HeldRequest>> = Mutex::new(Vec::new());
+
+/// The request `session` holds under `token`, out of `held`.
+fn take_held(held: &mut Vec<HeldRequest>, session: &Weak<Session>, token: u64) -> Option<HeldRequest> {
+   let index = held
+      .iter()
+      .position(|held| held.session.ptr_eq(session) && held.token == token)?;
+   Some(held.remove(index))
+}
+
+/// Drops the held requests nothing waits on anymore, and their bodies with
+/// them.
+pub(crate) fn forget_ended() {
+   lock(&HELD).retain(|held| held.verdict.waiting());
+}
+
+/// Keeps the request `session` holds under `token` for `release-request`, and
+/// gives the verdict letting go of it settles. `body` is the request as the
+/// hooks before the holding one left it, `changed` when they edited it.
+fn keep_held(
+   session: &Arc<Session>,
+   token: u64,
+   body: &[u8],
+   changed: bool,
+) -> Arc<crate::discord::Verdict> {
+   let verdict = Arc::new(crate::discord::Verdict::expiring_as(if changed {
+      RequestAction::Replace(body.to_vec())
+   } else {
+      RequestAction::Pass
+   }));
+   let owner = Arc::downgrade(session);
+   let mut held = lock(&HELD);
+   // A token held again lets go of the request it held before.
+   if let Some(before) = take_held(&mut held, &owner, token) {
+      before.let_go();
+   }
+   if held.len() >= MAX_HELD {
+      held.remove(0).let_go();
+   }
+   held.push(HeldRequest {
+      session: owner,
+      token,
+      body: body.to_vec(),
+      changed,
+      verdict: Arc::clone(&verdict),
+   });
+   drop(held);
+   verdict
+}
+
+/// How the `on-request` that just returned left its hold on the request.
+enum Hold {
+   None,
+   /// Held until the plugin lets go of it, which settles the verdict.
+   Kept(Arc<crate::discord::Verdict>),
+   /// Held and let go of before returning, with the body to send if any.
+   Released(Option<String>),
+}
+/// Held requests kept at most, the oldest let go first.
+const MAX_HELD: usize = 64;
+
+/// What the wasm request hooks made of a request: an action now, or a hold
+/// until the plugin releases it.
+pub enum Intercepted {
+   Now(RequestAction),
+   Held(Arc<crate::discord::Verdict>),
 }
 
 /// The plugin whose store `accessor` reaches.
@@ -1720,6 +1874,7 @@ pub(crate) fn owner<T>(accessor: &Accessor<T, HasSelf<Guest>>) -> Arc<Shared> {
 
 async fn api(
    plugin: &Arc<Shared>,
+   user: Option<u64>,
    method: &'static str,
    path: String,
    body: Option<String>,
@@ -1734,8 +1889,11 @@ async fn api(
          .then(|| ("Content-Type".to_owned(), "application/json".to_owned()))
          .into_iter()
          .collect();
-      platform
-         .discord(method, &path, headers, body.map_or_default(String::into_bytes))
+      let body = body.map_or_default(String::into_bytes);
+      match user {
+         Some(user) => platform.discord_as(user, method, &path, headers, body),
+         None => platform.discord(method, &path, headers, body),
+      }
          .map_err(|err| {
             match err {
                crate::discord::DiscordError::NoSession => discord::RequestError::NoSessionYet,
@@ -1773,7 +1931,15 @@ impl<T: Send> discord::HostWithStore<T> for HasSelf<Guest> {
       accessor: &Accessor<T, Self>,
       path: String,
    ) -> Result<discord::Response, discord::RequestError> {
-      api(&owner(accessor), "GET", path, None).await
+      api(&owner(accessor), None, "GET", path, None).await
+   }
+
+   async fn get_as(
+      accessor: &Accessor<T, Self>,
+      user: u64,
+      path: String,
+   ) -> Result<discord::Response, discord::RequestError> {
+      api(&owner(accessor), Some(user), "GET", path, None).await
    }
 
    async fn favorite_gifs(
@@ -1833,18 +1999,31 @@ async fn voice_action<T: Send>(
    .ok_or("no thread")?
 }
 
+const fn write_method(method: discord_write::WriteMethod) -> &'static str {
+   match method {
+      discord_write::WriteMethod::Post => "POST",
+      discord_write::WriteMethod::Put => "PUT",
+      discord_write::WriteMethod::Patch => "PATCH",
+      discord_write::WriteMethod::Delete => "DELETE",
+   }
+}
+
 impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
    async fn send(
       accessor: &Accessor<T, Self>,
       request: discord_write::Write,
    ) -> Result<discord::Response, discord::RequestError> {
-      let method = match request.method {
-         discord_write::WriteMethod::Post => "POST",
-         discord_write::WriteMethod::Put => "PUT",
-         discord_write::WriteMethod::Patch => "PATCH",
-         discord_write::WriteMethod::Delete => "DELETE",
-      };
-      api(&owner(accessor), method, request.path, request.body).await
+      let method = write_method(request.method);
+      api(&owner(accessor), None, method, request.path, request.body).await
+   }
+
+   async fn send_as(
+      accessor: &Accessor<T, Self>,
+      user: u64,
+      request: discord_write::Write,
+   ) -> Result<discord::Response, discord::RequestError> {
+      api(&owner(accessor), Some(user), write_method(request.method), request.path, request.body)
+         .await
    }
 
    #[expect(clippy::unused_async_trait_impl, reason = "the generated trait declares it async")]
@@ -1993,12 +2172,29 @@ fn adds_foreign(plugin: &Shared, before: &[u8], after: &str) -> bool {
 /// is about to send.
 #[must_use]
 pub fn intercept_request(matched: &[u64], method: &str, path: &str, body: &[u8]) -> RequestAction {
+   match intercept_request_holding(matched, method, path, body, false) {
+      Intercepted::Now(action) => action,
+      Intercepted::Held(_) => RequestAction::Pass,
+   }
+}
+
+/// [`intercept_request`], letting a plugin hold the request back when
+/// `can_hold`, which only a caller that can wait on the verdict passes. A held
+/// request skips the hooks after the one holding it.
+#[must_use]
+pub fn intercept_request_holding(
+   matched: &[u64],
+   method: &str,
+   path: &str,
+   body: &[u8],
+   can_hold: bool,
+) -> Intercepted {
    use crate::wasm::bindings::exports::sunbird::plugin::discord_write_handler::RequestVerdict;
    if crate::discord::private(path) {
-      return RequestAction::Pass;
+      return Intercepted::Now(RequestAction::Pass);
    }
    let Some(method_enum) = method_of(method) else {
-      return RequestAction::Pass;
+      return Intercepted::Now(RequestAction::Pass);
    };
    let watches = lock(&WATCHES)
       .iter()
@@ -2015,21 +2211,66 @@ pub fn intercept_request(matched: &[u64], method: &str, path: &str, body: &[u8])
       };
       let request = endpoint::request(method_enum, path);
       let (lease, body) = body_of(Arc::new(current.clone()), true);
-      let verdict = session.blocking(async |accessor, exports| {
+      let verdict = session.blocking("HTTP request", async |accessor, exports| {
          let Some(handler) = exports.discord_write.as_ref() else {
-            return Ok(RequestVerdict::Keep);
+            return Ok((RequestVerdict::Keep, Hold::None));
          };
-         let body = accessor.with(|mut access| access.get().table.push(body))?;
+         let body = accessor.with(|mut access| {
+            let guest = access.get();
+            guest.hold = if can_hold { HoldAsk::Open } else { HoldAsk::Closed };
+            guest.table.push(body)
+         })?;
          let borrowed = Resource::new_borrow(body.rep());
          let verdict = handler
             .call_on_request(accessor, tag, request, borrowed)
             .await;
-         accessor.with(|mut access| access.get().table.delete(body))?;
-         verdict
+         let keeps = matches!(verdict, Ok(RequestVerdict::Keep));
+         let hold = accessor.with(|mut access| {
+            let guest = access.get();
+            let asked = std::mem::replace(&mut guest.hold, HoldAsk::Closed);
+            guest.table.delete(body).map(|_| match asked {
+               // Kept before the store is free for the plugin's tasks, so a
+               // `release-request` from one of them finds the request.
+               HoldAsk::Asked(token) if keeps => {
+                  Hold::Kept(keep_held(&session, token, &current, changed))
+               },
+               HoldAsk::Released(body)
+                  if matches!(verdict, Ok(RequestVerdict::Keep | RequestVerdict::Replace(_))) =>
+               {
+                  Hold::Released(body)
+               },
+               _ => Hold::None,
+            })
+         })?;
+         verdict.map(|verdict| (verdict, hold))
       });
       lease.end();
+      let verdict = match verdict {
+         Some((_, Hold::Kept(verdict))) => return Intercepted::Held(verdict),
+         // Let go of as a later release would: the hooks after this one are
+         // not asked, and without a body it goes as the earlier ones left it.
+         Some((_, Hold::Released(body))) => {
+            let body = body.filter(|text| {
+               let foreign = adds_foreign(&session.shared, &current, text);
+               if foreign {
+                  log::warn!(
+                     "[{}] released a request adding a foreign host, sent as it was",
+                     session.shared.name
+                  );
+               }
+               !foreign
+            });
+            return Intercepted::Now(match body {
+               Some(text) => RequestAction::Replace(text.into_bytes()),
+               None if changed => RequestAction::Replace(current),
+               None => RequestAction::Pass,
+            });
+         },
+         Some((verdict, Hold::None)) => Some(verdict),
+         None => None,
+      };
       let text = match verdict {
-         Some(RequestVerdict::Drop) => return RequestAction::Drop,
+         Some(RequestVerdict::Drop) => return Intercepted::Now(RequestAction::Drop),
          Some(RequestVerdict::Replace(text)) => text,
          Some(RequestVerdict::Keep) => {
             let Some(text) = edited(&lease) else {
@@ -2046,11 +2287,11 @@ pub fn intercept_request(matched: &[u64], method: &str, path: &str, body: &[u8])
       current = text.into_bytes();
       changed = true;
    }
-   if changed {
+   Intercepted::Now(if changed {
       RequestAction::Replace(current)
    } else {
       RequestAction::Pass
-   }
+   })
 }
 
 /// A response as the hooks so far left it, parsed once for all of them.
@@ -2438,6 +2679,7 @@ const fn panel_look(panel: &ui::FloatingPanel) -> crate::platform::FloatingPanel
       drag_anywhere: panel.drag_anywhere,
       minimizable:   panel.minimizable,
       closable:      panel.closable,
+      close_outside: false,
       max_height:    match panel.max_height {
          ui::PanelHeight::Standard => crate::platform::PanelHeight::Standard,
          ui::PanelHeight::Fixed(px) => crate::platform::PanelHeight::Fixed(px),
@@ -2719,6 +2961,42 @@ impl Guest {
          Some(uri) if !self.plugin.permissions.image(uri) => Err(ui::UiError::Refused),
          _ => Ok(()),
       }
+   }
+}
+
+pub struct VoiceStatus(u64);
+
+impl Drop for VoiceStatus {
+   fn drop(&mut self) {
+      if let Some(platform) = crate::platform() {
+         platform.show_voice_status(self.0, None);
+      }
+   }
+}
+
+impl ui::HostVoiceStatus for Guest {
+   fn update(&mut self, held: Resource<VoiceStatus>, text: Option<String>) {
+      if let Ok(VoiceStatus(id)) = self.table.get(&held)
+         && let Some(platform) = crate::platform()
+      {
+         let line = text
+            .as_deref()
+            .and_then(|text| text.lines().next())
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+               let end = line
+                  .char_indices()
+                  .nth(64)
+                  .map_or(line.len(), |(i, _)| i);
+               &line[..end]
+            });
+         platform.show_voice_status(*id, line);
+      }
+   }
+
+   fn drop(&mut self, held: Resource<VoiceStatus>) -> wasmtime::Result<()> {
+      self.table.delete(held)?;
+      Ok(())
    }
 }
 
@@ -3450,6 +3728,17 @@ impl ui::Host for Guest {
          .map_err(|_| ui::UiError::NotOnThisPlatform)
    }
 
+   fn add_voice_status(&mut self) -> Result<Resource<VoiceStatus>, ui::UiError> {
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .voice_status()
+         .map_err(refusal)?;
+      self
+         .table
+         .push(VoiceStatus(next_id()))
+         .map_err(|_| ui::UiError::Failed)
+   }
+
    fn add_user_panel(
       &mut self,
       panel: Option<ui::Panel>,
@@ -3536,6 +3825,10 @@ impl ui::Host for Guest {
          return Err(ui::UiError::Failed);
       };
       Ok(held)
+   }
+
+   fn clicked_on(&mut self) -> ui::ClickSpot {
+      self.clicked
    }
 
    fn add_message_click(&mut self, tag: u32) -> Result<Resource<Mounted>, ui::UiError> {
@@ -3715,6 +4008,14 @@ impl ui::Host for Guest {
       self.add_gif_action(tag, row)
    }
 
+   fn add_media_action(
+      &mut self,
+      tag: u32,
+      row: ui::Choice,
+   ) -> Result<Resource<crate::wasm::actions::MediaAction>, ui::UiError> {
+      self.add_media_action(tag, row)
+   }
+
    fn add_completions(
       &mut self,
       rows: Vec<ui::Completion>,
@@ -3749,6 +4050,13 @@ impl ui::Host for Guest {
       crate::platform()
          .ok_or(ui::UiError::NotOnThisPlatform)?
          .start_gesture(message, gesture)
+         .map_err(refusal)
+   }
+
+   fn record_voice_message(&mut self, channel: u64) -> Result<(), ui::UiError> {
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .record_voice(channel)
          .map_err(refusal)
    }
 
@@ -3888,10 +4196,15 @@ fn send_mounted(id: u64, row: Option<u32>, event: UiEvent) {
 
 #[cfg(test)]
 mod tests {
-   use std::sync::Arc;
+   use std::sync::{
+      Arc,
+      Weak,
+   };
 
    use super::{
       Draft,
+      HELD,
+      HeldRequest,
       Json,
       Lease,
       Links,
@@ -3899,9 +4212,35 @@ mod tests {
       Permissions,
       Vouched,
       button_ids,
+      lock,
       remember,
+      take_held,
       written,
    };
+   use crate::discord::{
+      Later,
+      Verdict,
+   };
+
+   #[test]
+   fn a_hold_nothing_waits_on_is_forgotten() {
+      let waits = [u64::MAX - 1, u64::MAX].map(|token| {
+         let verdict = Arc::new(Verdict::default());
+         lock(&HELD).push(HeldRequest {
+            session: Weak::new(),
+            token,
+            body: b"hi".to_vec(),
+            changed: false,
+            verdict: Arc::clone(&verdict),
+         });
+         Later::held(verdict)
+      });
+      let [ended, waiting] = waits;
+      drop(ended);
+      assert!(take_held(&mut lock(&HELD), &Weak::new(), u64::MAX - 1).is_none());
+      assert!(take_held(&mut lock(&HELD), &Weak::new(), u64::MAX).is_some());
+      drop(waiting);
+   }
 
    #[test]
    fn a_response_writer_never_edits_the_tree_an_observer_reads() {
