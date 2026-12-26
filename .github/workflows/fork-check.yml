@@ -1,0 +1,72 @@
+# Temporary, on the fork's ci-dm-header branch only. Not part of any pull request.
+name: fork check
+on:
+  push:
+    branches: [ci-dm-header]
+permissions:
+  contents: read
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        do:
+          - clippy --locked -p phoenix-runtime-desktop -p phoenix-sigs --all-targets -- -D warnings -A clippy::ifs_as_logical_ops
+          - test --locked -p phoenix-runtime-desktop -p phoenix-sigs
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy --no-self-update
+      - run: cargo +stable ${{ matrix.do }}
+  # Builds the Windows loader and injector from this branch, so the change can
+  # be run in a real Discord without a Rust toolchain on that PC.
+  windows-build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      # As nix/release.nix builds it: static CRT, and marked a prerelease build.
+      RUSTFLAGS: -C target-feature=+crt-static
+      SUNBIRD_PRERELEASE: ${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - run: cargo +stable build --locked --release -p phoenix-loader -p phoenix-inject
+      - name: what was built
+        shell: bash
+        run: |
+          sha256sum target/release/phoenix.dll target/release/phoenix-inject.exe
+          git log -1 --format='%H %s'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sunbird-dm-header-test
+          path: |
+            target/release/phoenix.dll
+            target/release/phoenix-inject.exe
+          retention-days: 7
+          if-no-files-found: error
+  # Every locator against the two Discord builds this commit pins per platform.
+  locators:
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [windows-x86_64, linux-x86_64, macos-aarch64]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get install -y brotli jq
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - run: cargo +stable build --locked --release -p sigscan
+      - shell: bash
+        run: |
+          set -o pipefail
+          sh scripts/check-discord.sh ${{ matrix.platform }} target/release/sigscan 2>&1 | tee out.txt
+          echo; grep -n "channel toolbar" out.txt
