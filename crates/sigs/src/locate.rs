@@ -2601,8 +2601,9 @@ pub const LOCATORS: &[Locator] = &[
       families: DESKTOP,
       run:      |ix| {
          let found = channel::channel_toolbar(ix)?;
+         let row = found.row.map(|row| hookable(ix, row)).transpose()?;
          Ok(format!(
-            "button {}, append {}, id {:#x}, sizes {:#x}/{:#x}, click +{:#x}",
+            "button {}, append {}, id {:#x}, sizes {:#x}/{:#x}, click +{:#x}, row {row:?}",
             hookable(ix, found.button)?,
             hookable(ix, found.append)?,
             found.members_id,

@@ -8,11 +8,16 @@
 //! a click handler of ours, and adds it after. The toolbar has no member list
 //! button where Discord shows no member list, and plugin buttons follow it
 //! there.
+//!
+//! In a DM the same function adds the profile button instead, with another
+//! `append`. On Windows x64 [`row_detour`] adds the plugin buttons after it
+//! once the function has returned the toolbar.
 
 use std::{
    cell::Cell,
    ffi::c_void,
    ptr,
+   slice,
    sync::{
       OnceLock,
       PoisonError,
@@ -62,6 +67,8 @@ type ShortButtonFn = unsafe extern "C" fn(
 ) -> *mut u8;
 /// `append(out, &mut toolbar, &mut button) -> out`.
 type AppendFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut u8) -> *mut u8;
+/// `row(out, &mut toolbar, captures, _) -> out`.
+type RowFn = unsafe extern "C" fn(*mut u8, *const u8, usize, usize) -> *mut u8;
 
 /// A plugin's header button, as drawn.
 #[derive(Clone)]
@@ -77,6 +84,7 @@ pub struct HeaderButton {
 static BUTTON: OnceLock<ButtonFn> = OnceLock::new();
 static SHORT_BUTTON: OnceLock<ShortButtonFn> = OnceLock::new();
 static APPEND: OnceLock<AppendFn> = OnceLock::new();
+static ROW: OnceLock<RowFn> = OnceLock::new();
 static MEMBERS_ID: AtomicUsize = AtomicUsize::new(0);
 static ON_CLICK: AtomicUsize = AtomicUsize::new(0);
 static TOOLBAR_SIZE: AtomicUsize = AtomicUsize::new(0);
@@ -87,6 +95,8 @@ static WORKER: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
 thread_local! {
    /// The `App` the member list button was built with, until it is added.
    static APP: Cell<usize> = const { Cell::new(0) };
+   /// Whether [`append_detour`] added to the toolbar [`row_detour`] waits for.
+   static ADDED: Cell<bool> = const { Cell::new(false) };
 }
 
 static CLICK_VTBL: RcFnVtbl = RcFnVtbl {
@@ -136,6 +146,9 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          append_detour as *const () as usize,
       );
    READY.store(hooked, Ordering::Release);
+   if hooked && let Some(row) = found.row {
+      hook(image, &ROW, row, row_detour as *const () as usize);
+   }
 }
 
 /// Hooks `target` with `detour` and stores its original in `slot`.
@@ -242,17 +255,53 @@ unsafe extern "C" fn append_detour(out: *mut u8, toolbar: *mut u8, button: *mut 
    if cx == 0 || toolbar.is_null() || !ready() {
       return toolbar;
    }
+   ADDED.set(true);
+   add_all(toolbar, cx as *mut c_void);
+   toolbar
+}
+
+unsafe extern "C" fn row_detour(
+   out: *mut u8,
+   toolbar: *const u8,
+   captures: usize,
+   rest: usize,
+) -> *mut u8 {
+   let size = TOOLBAR_SIZE.load(Ordering::Acquire);
+   let mut before = Scratch::<{ layout::SCRATCH_CAP }>::zeroed();
+   // SAFETY: `toolbar` is a whole toolbar of the decoded size, which fits
+   // `before`, and the original takes the caller's own arguments.
+   let toolbar = unsafe {
+      ptr::copy_nonoverlapping(toolbar, before.as_mut_ptr(), size);
+      ADDED.set(false);
+      ROW.wait()(out, toolbar, captures, rest)
+   };
+   if ADDED.get() || toolbar.is_null() || !ready() {
+      return toolbar;
+   }
+   // Discord moves the toolbar on as it was where it adds no button.
+   // SAFETY: the returned toolbar has the decoded size too.
+   let after = unsafe { slice::from_raw_parts(toolbar, size) };
+   if *after != before.bytes()[..size]
+      && let Some(cx) = crate::redraw::rendering_app()
+   {
+      add_all(toolbar, cx);
+   }
+   toolbar
+}
+
+/// Adds every plugin button to `toolbar`.
+fn add_all(toolbar: *mut u8, cx: *mut c_void) {
    let buttons = BUTTONS
       .read()
       .unwrap_or_else(PoisonError::into_inner)
       .clone();
-   if !buttons.is_empty() {
-      for button in &buttons {
-         let _ = std::panic::catch_unwind(|| add(toolbar, button, cx as *mut c_void));
-      }
-      crate::health::slot_drawn(phoenix_runtime::MountSlot::HeaderActions);
+   if buttons.is_empty() {
+      return;
    }
-   toolbar
+   for button in &buttons {
+      let _ = std::panic::catch_unwind(|| add(toolbar, button, cx));
+   }
+   crate::health::slot_drawn(phoenix_runtime::MountSlot::HeaderActions);
 }
 
 /// Builds `button` like the member list button and adds it to `toolbar`,
@@ -295,7 +344,7 @@ fn add(toolbar: *mut u8, button: &HeaderButton, cx: *mut c_void) {
    {
       raw.put(on_click, [rc as usize, ptr::from_ref(&CLICK_VTBL) as usize]);
    }
-   // SAFETY: `toolbar` is the live toolbar `append` just returned, and `raw`
+   // SAFETY: `toolbar` is the live toolbar Discord just returned, and `raw`
    // holds a whole button, which `append` moves out of.
    unsafe {
       append(out.as_mut_ptr(), toolbar, raw.as_mut_ptr());

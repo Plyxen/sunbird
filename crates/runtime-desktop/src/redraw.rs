@@ -321,6 +321,14 @@ pub fn with_app(task: Task) -> bool {
    mem::replace(&mut queue.wake_pending, true) || post(wake, &mut queue)
 }
 
+/// The live `&mut App`, for a detour that Discord's render on GPUI's UI
+/// thread called and did not hand one. None before [`observe_app`] saw it.
+pub fn rendering_app() -> Option<*mut c_void> {
+   let (layout, app) = (LAYOUT.get()?, APP.get()?);
+   (app.thread == std::thread::current().id())
+      .then(|| ptr::with_exposed_provenance_mut(app.cell + layout.app.app_ptr))
+}
+
 fn post(wake: &transport::Wake, queue: &mut Queue) -> bool {
    if wake.post() {
       true
