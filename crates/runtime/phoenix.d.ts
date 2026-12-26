@@ -1893,8 +1893,9 @@ declare namespace Phoenix {
   /// turned off.
   interface Ui {
     /// In the chat header, left of search. On Desktop Phoenix, in the channel toolbar after the
-    /// member list button (where Discord shows one), with `label` as its tooltip and `icon` mapped
-    /// to Mana's icon of that name (`res://ic_mana_panel_open` is `PanelOpen`); `tint` is ignored.
+    /// member list button (where Discord shows one) or, on Windows x64, after a DM's last button,
+    /// with `label` as its tooltip and `icon` mapped to Mana's icon of that name
+    /// (`res://ic_mana_panel_open` is `PanelOpen`); `tint` is ignored.
     addHeaderButton(options: ButtonOptions): ButtonRemover;
     /// In the message box, left of the emoji button. On Desktop Phoenix too when `icon` is SVG
     /// source, drawn in the bar's icon color, or in `tint` while it is set; a `res://` icon shows
