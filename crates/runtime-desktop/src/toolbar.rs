@@ -79,6 +79,9 @@ pub struct HeaderButton {
    pub priority: i32,
    /// Element id, `sunbird-header-{id}`.
    element:      &'static str,
+   /// Element id in a DM, `sunbird-header-dm-{id}`, so a theme can place the
+   /// button among a DM's own.
+   dm_element:   &'static str,
 }
 
 static BUTTON: OnceLock<ButtonFn> = OnceLock::new();
@@ -186,6 +189,7 @@ pub fn set(id: u64, icon: u16, label: String, priority: i32) {
             label,
             priority,
             element: gpui::intern_str(&format!("sunbird-header-{id}")),
+            dm_element: gpui::intern_str(&format!("sunbird-header-dm-{id}")),
          });
       },
    }
@@ -256,7 +260,7 @@ unsafe extern "C" fn append_detour(out: *mut u8, toolbar: *mut u8, button: *mut 
       return toolbar;
    }
    ADDED.set(true);
-   add_all(toolbar, cx as *mut c_void);
+   add_all(toolbar, cx as *mut c_void, |button| button.element);
    toolbar
 }
 
@@ -284,13 +288,13 @@ unsafe extern "C" fn row_detour(
    if *after != before.bytes()[..size]
       && let Some(cx) = crate::redraw::rendering_app()
    {
-      add_all(toolbar, cx);
+      add_all(toolbar, cx, |button| button.dm_element);
    }
    toolbar
 }
 
-/// Adds every plugin button to `toolbar`.
-fn add_all(toolbar: *mut u8, cx: *mut c_void) {
+/// Adds every plugin button to `toolbar`, named by `element`.
+fn add_all(toolbar: *mut u8, cx: *mut c_void, element: fn(&HeaderButton) -> &'static str) {
    let buttons = BUTTONS
       .read()
       .unwrap_or_else(PoisonError::into_inner)
@@ -299,7 +303,7 @@ fn add_all(toolbar: *mut u8, cx: *mut c_void) {
       return;
    }
    for button in &buttons {
-      let _ = std::panic::catch_unwind(|| add(toolbar, button, cx));
+      let _ = std::panic::catch_unwind(|| add(toolbar, button, element(button), cx));
    }
    crate::health::slot_drawn(phoenix_runtime::MountSlot::HeaderActions);
 }
@@ -307,7 +311,7 @@ fn add_all(toolbar: *mut u8, cx: *mut c_void) {
 /// Builds `button` like the member list button and adds it to `toolbar`,
 /// which `append` pushes into in place before moving it to a separate return
 /// slot.
-fn add(toolbar: *mut u8, button: &HeaderButton, cx: *mut c_void) {
+fn add(toolbar: *mut u8, button: &HeaderButton, element: &'static str, cx: *mut c_void) {
    let Some(append) = APPEND.get() else {
       return;
    };
@@ -319,8 +323,8 @@ fn add(toolbar: *mut u8, button: &HeaderButton, cx: *mut c_void) {
    // shapes; it moves `tooltip` into the button and writes at most the
    // decoded button size, which fits `raw`.
    unsafe {
-      let id = button.element.as_ptr();
-      let len = button.element.len();
+      let id = element.as_ptr();
+      let len = element.len();
       let icon = u32::from(button.icon);
       if let Some(build) = SHORT_BUTTON.get() {
          build(raw.as_mut_ptr(), id, len, icon, &raw mut tooltip, 0, cx);
