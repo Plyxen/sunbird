@@ -630,6 +630,10 @@ pub struct ChannelToolbar {
    pub toolbar_size: usize,
    /// The button's `Option<Rc<dyn Fn>>` click handler: data, then vtable.
    pub on_click:     usize,
+   /// `row(out, &mut toolbar, captures) -> out`, which adds the member list
+   /// button, or a DM's last button by another `append`, and moves the
+   /// toolbar to `out`. Windows x64 only.
+   pub row:          Option<usize>,
 }
 
 /// Finds [`ChannelToolbar`] from the member list button's id.
@@ -743,6 +747,10 @@ fn toolbar_at(ix: &Index<'_>, load: usize, members_id: usize) -> Found<ChannelTo
       ));
    }
    let short_button = short_toolbar_button(ix, button)?;
+   // A detour passes on the four register arguments.
+   let row = (ix.isa == (Isa::X86_64 { win64: true })
+      && super::stack_arity(ix, &toolbar).is_none())
+   .then_some(toolbar.start);
    Ok(ChannelToolbar {
       button,
       short_button,
@@ -751,6 +759,7 @@ fn toolbar_at(ix: &Index<'_>, load: usize, members_id: usize) -> Found<ChannelTo
       button_size,
       toolbar_size,
       on_click,
+      row,
    })
 }
 
