@@ -149,8 +149,13 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          append_detour as *const () as usize,
       );
    READY.store(hooked, Ordering::Release);
-   if hooked && let Some(row) = found.row {
-      hook(image, &ROW, row, row_detour as *const () as usize);
+   if hooked && cfg!(all(windows, target_arch = "x86_64")) {
+      match crate::located::get("channel::toolbar_row", || channel::toolbar_row(ix, &found)) {
+         Ok(row) => {
+            hook(image, &ROW, row, row_detour as *const () as usize);
+         },
+         Err(err) => log::warn!("header buttons: {err}, none are drawn in DMs"),
+      }
    }
 }
 

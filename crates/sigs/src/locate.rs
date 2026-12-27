@@ -2721,9 +2721,8 @@ pub const LOCATORS: &[Locator] = &[
       families: DESKTOP,
       run:      |ix| {
          let found = channel::channel_toolbar(ix)?;
-         let row = found.row.map(|row| hookable(ix, row)).transpose()?;
          Ok(format!(
-            "button {}, append {}, id {:#x}, sizes {:#x}/{:#x}, click +{:#x}, row {row:?}",
+            "button {}, append {}, id {:#x}, sizes {:#x}/{:#x}, click +{:#x}",
             hookable(ix, found.button)?,
             hookable(ix, found.append)?,
             found.members_id,
@@ -2731,6 +2730,18 @@ pub const LOCATORS: &[Locator] = &[
             found.toolbar_size,
             found.on_click
          ))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "channel toolbar row",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.isa != (crate::index::Isa::X86_64 { win64: true }) {
+            return Ok("unsupported desktop target".to_owned());
+         }
+         let row = channel::toolbar_row(ix, &channel::channel_toolbar(ix)?)?;
+         hookable(ix, row).map(|at| format!("{at} CALLERS {:?}", ix.func(row).map(|f| f.callers().len())))
       },
    },
    #[cfg(desktop_locators)]

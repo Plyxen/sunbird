@@ -1,0 +1,23 @@
+# Temporary, on the fork's ci-dm-header-count branch only. Not part of any pull request.
+name: fork check
+on:
+  push:
+    branches: [ci-dm-header-count]
+permissions:
+  contents: read
+jobs:
+  locators:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get install -y brotli jq
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - run: cargo +stable build --locked --release -p sigscan
+      - shell: bash
+        run: |
+          set -o pipefail
+          sh scripts/check-discord.sh windows-x86_64 target/release/sigscan 2>&1 | tee out.txt
+          echo; grep -n "channel toolbar" out.txt
