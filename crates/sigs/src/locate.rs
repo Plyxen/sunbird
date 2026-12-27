@@ -2767,6 +2767,18 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "DM toolbar appends",
+      families: DESKTOP,
+      run:      |ix| {
+         let toolbar = channel::channel_toolbar(ix)?;
+         Ok(match channel::dm_appends(ix, &toolbar)? {
+            Some([profile, group]) => format!("{profile:#x}, {group:#x}"),
+            None => "no separate DM buttons".to_owned(),
+         })
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "ready text",
       families: DESKTOP,
       run:      |ix| {

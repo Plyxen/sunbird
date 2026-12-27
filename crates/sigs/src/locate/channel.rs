@@ -630,6 +630,8 @@ pub struct ChannelToolbar {
    pub toolbar_size: usize,
    /// The button's `Option<Rc<dyn Fn>>` click handler: data, then vtable.
    pub on_click:     usize,
+   /// The function that builds the last button in a channel header.
+   pub row:          usize,
 }
 
 /// Finds [`ChannelToolbar`] from the member list button's id.
@@ -751,7 +753,50 @@ fn toolbar_at(ix: &Index<'_>, load: usize, members_id: usize) -> Found<ChannelTo
       button_size,
       toolbar_size,
       on_click,
+      row: toolbar.start,
    })
+}
+
+/// Windows 101989 ends the profile and group DM paths with the same
+/// toolbar move. Older rows only append the server member list button.
+pub fn dm_appends(ix: &Index<'_>, toolbar: &ChannelToolbar) -> Found<Option<[usize; 2]>> {
+   if ix.isa != (Isa::X86_64 { win64: true }) {
+      return Ok(None);
+   }
+   let src = ix.isa.slot_arg(0).ok_or("no toolbar argument register")?;
+   // Both appends jump straight to the member-list append's return path.
+   // The intermediate builders also copy a toolbar of the same size.
+   let steps = ix.func(toolbar.row)?.steps();
+   let mut ops = steps
+      .iter()
+      .filter(|step| !matches!(step.native, Native::X86(Mnemonic::Nop)));
+   let Some(ret) = ops
+      .find(|step| step.op == Op::Call(toolbar.append))
+      .and_then(|_| ops.next())
+   else {
+      return Err("missing toolbar return".to_owned());
+   };
+   let mut matches = steps.iter().enumerate().filter_map(|(i, step)| {
+      let Op::Call(target) = step.op else {
+         return None;
+      };
+      let next = steps[i + 1..]
+         .iter()
+         .find(|s| !matches!(s.native, Native::X86(Mnemonic::Nop)))?;
+      if next.op != Op::Jump(ret.at) {
+         return None;
+      }
+      // Older rows also reach this return through a plain memcpy.
+      let func = ix.func(target).ok()?;
+      (super::stack_arity(ix, &func).is_none()
+         && copies_from(ix, &func.flat_steps(), src) == [toolbar.toolbar_size])
+         .then_some((step.at, target))
+   });
+   match (matches.next(), matches.next(), matches.next()) {
+      (None, ..) => Ok(None),
+      (Some((a, first)), Some((b, second)), None) if first == second => Ok(Some([a, b])),
+      _ => Err("ambiguous DM toolbar appends".to_owned()),
+   }
 }
 
 /// Distinguish the Windows builders by their complete trailing argument layout.
