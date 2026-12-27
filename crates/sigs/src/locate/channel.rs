@@ -632,8 +632,8 @@ pub struct ChannelToolbar {
    pub on_click:     usize,
    /// `row(out, &mut toolbar, captures) -> out`, which adds the member list
    /// button, or a DM's last button by another `append`, and moves the
-   /// toolbar to `out`. Windows x64 only.
-   pub row:          Option<usize>,
+   /// toolbar to `out`. [`toolbar_row`] tells whether it can be hooked.
+   pub row:          usize,
 }
 
 /// Finds [`ChannelToolbar`] from the member list button's id.
@@ -747,10 +747,6 @@ fn toolbar_at(ix: &Index<'_>, load: usize, members_id: usize) -> Found<ChannelTo
       ));
    }
    let short_button = short_toolbar_button(ix, button)?;
-   // A detour passes on the four register arguments.
-   let row = (ix.isa == (Isa::X86_64 { win64: true })
-      && super::stack_arity(ix, &toolbar).is_none())
-   .then_some(toolbar.start);
    Ok(ChannelToolbar {
       button,
       short_button,
@@ -759,8 +755,27 @@ fn toolbar_at(ix: &Index<'_>, load: usize, members_id: usize) -> Found<ChannelTo
       button_size,
       toolbar_size,
       on_click,
-      row,
+      row: toolbar.start,
    })
+}
+
+/// [`ChannelToolbar::row`], when a detour can stand in for it: it takes no more
+/// than the four register arguments of Windows x64, and one function calls it.
+pub fn toolbar_row(ix: &Index<'_>, toolbar: &ChannelToolbar) -> Found<usize> {
+   if ix.isa != (Isa::X86_64 { win64: true }) {
+      return Err("the toolbar row is hooked on Windows x64 only".to_owned());
+   }
+   let row = ix.func(toolbar.row)?;
+   if let Some(args) = super::stack_arity(ix, &row) {
+      return Err(format!("the toolbar row {row:?} takes {args} arguments"));
+   }
+   let callers = row.callers().len();
+   if callers != 1 {
+      return Err(format!(
+         "the toolbar row {row:?} has {callers} callers, not 1"
+      ));
+   }
+   Ok(row.start)
 }
 
 /// Distinguish the Windows builders by their complete trailing argument layout.
