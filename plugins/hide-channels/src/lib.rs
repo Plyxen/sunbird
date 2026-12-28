@@ -6,7 +6,10 @@ use std::cell::RefCell;
 
 use exports::sunbird::plugin::rewrite_handler::Verdict;
 use sunbird::plugin::{
-   discord,
+   discord::{
+      get_as,
+      signed_in,
+   },
    gateway::{
       Filter,
       Payload,
@@ -107,14 +110,23 @@ fn save(hidden: &[Channel]) {
    }
 }
 
-/// Feeds this client `event` for `channel`.
-fn tell(event: Event, channel: &Channel) {
-   if let Err(err) = enqueue(event.name(), &channel.json) {
+/// Feeds this client `event` for `channel`, and answers whether it was taken.
+fn tell(event: Event, channel: &Channel) -> bool {
+   let fed = enqueue(event.name(), &channel.json).or_else(|err| {
+      // A topic may link where this plugin may not. Discord has it again once
+      // it next lists the channel.
+      match Value::parse(&channel.json).filter(|json| json.remove("topic")) {
+         Some(json) => enqueue(event.name(), &json.to_text()),
+         None => Err(err),
+      }
+   });
+   if let Err(err) = &fed {
       write(
          Level::Warn,
          &format!("hide-channels: {}: {}", event.name(), err.name()),
       );
    }
+   fed.is_ok()
 }
 
 fn hide_all() {
@@ -125,22 +137,42 @@ fn hide_all() {
    });
 }
 
-/// Discord's answer for channel `id`, `None` when none came.
-async fn fetch(id: u64) -> Option<discord::Response> {
-   discord::get(format!("/channels/{id}"))
-      .await
-      .map_err(|err| {
-         write(
-            Level::Warn,
-            &format!("hide-channels: reading a channel: {}", err.name()),
-         );
-      })
-      .ok()
+/// What Discord says of a channel.
+enum Answer {
+   Now(Value),
+   /// No signed-in account can see it.
+   Gone,
+   Silent,
+}
+
+/// Asks as every signed-in account, since one that hid the channel may see it
+/// where the one in front may not.
+async fn ask(id: u64) -> Answer {
+   let users = signed_in();
+   let mut gone = !users.is_empty();
+   for user in users {
+      match get_as(user, format!("/channels/{id}")).await {
+         Ok(answer) if answer.status == 200 => {
+            if let Some(json) = Value::parse(&answer.body) {
+               return Answer::Now(json);
+            }
+            gone = false;
+         },
+         Ok(answer) => gone &= matches!(answer.status, 403 | 404),
+         Err(err) => {
+            write(
+               Level::Warn,
+               &format!("hide-channels: reading a channel: {}", err.name()),
+            );
+            gone = false;
+         },
+      }
+   }
+   if gone { Answer::Gone } else { Answer::Silent }
 }
 
 async fn hide(id: u64) {
-   let answer = fetch(id).await.filter(|answer| answer.status == 200);
-   let Some(json) = answer.and_then(|answer| Value::parse(&answer.body)) else {
+   let Answer::Now(json) = ask(id).await else {
       toast("Couldn't hide that channel. Try again in a moment");
       return;
    };
@@ -148,7 +180,10 @@ async fn hide(id: u64) {
       toast("Only a server's channels can be hidden, not categories, threads or DMs");
       return;
    };
-   tell(Event::ChannelDelete, &channel);
+   if !tell(Event::ChannelDelete, &channel) {
+      toast(&format!("Couldn't hide {}", channel.label));
+      return;
+   }
    toast(&format!(
       "Hid {}. Right-click the server to show it again",
       channel.label
@@ -160,29 +195,44 @@ async fn hide(id: u64) {
    });
 }
 
-async fn show(mut channel: Channel) {
-   let gone = match fetch(channel.id).await {
-      Some(answer) if answer.status == 200 => {
-         // What was posted meanwhile makes it unread again.
-         if let Some(now) = Value::parse(&answer.body).as_ref().and_then(Channel::read) {
-            channel = now;
-         }
-         false
-      },
-      Some(answer) => matches!(answer.status, 403 | 404),
-      None => false,
+/// Puts hidden channel `id` back as Discord has it now, or as last known when
+/// Discord doesn't say. `Err` says why it stays away.
+async fn put_back(id: u64) -> Result<(), String> {
+   let answer = ask(id).await;
+   let known = HIDDEN.with_borrow(|hidden| hidden.iter().find(|known| known.id == id).cloned());
+   let Some(mut channel) = known else {
+      return Ok(());
    };
+   match answer {
+      // What was posted meanwhile makes it unread again.
+      Answer::Now(json) => channel = Channel::read(&json).unwrap_or(channel),
+      Answer::Gone => {
+         forget(id);
+         return Err(format!(
+            "{} was deleted, or you can't see it any more",
+            channel.label
+         ));
+      },
+      Answer::Silent => {},
+   }
+   if tell(Event::ChannelUpdate, &channel) {
+      Ok(())
+   } else {
+      Err(format!("Couldn't show {}", channel.label))
+   }
+}
+
+fn forget(id: u64) {
    HIDDEN.with_borrow_mut(|hidden| {
-      hidden.retain(|known| known.id != channel.id);
+      hidden.retain(|known| known.id != id);
       save(hidden);
    });
-   if gone {
-      toast(&format!(
-         "{} was deleted, or you can't see it any more",
-         channel.label
-      ));
-   } else {
-      tell(Event::ChannelUpdate, &channel);
+}
+
+async fn show(id: u64) {
+   match put_back(id).await {
+      Ok(()) => forget(id),
+      Err(why) => toast(&why),
    }
 }
 
@@ -203,11 +253,11 @@ async fn list(server: u64) {
    };
    let picked = picked as usize;
    if picked < channels.len() {
-      show(channels.swap_remove(picked)).await;
+      show(channels[picked].id).await;
       return;
    }
    for channel in channels {
-      show(channel).await;
+      show(channel.id).await;
    }
 }
 
@@ -271,11 +321,12 @@ impl Plugin for HideChannels {
    }
 
    async fn stopping() {
-      HIDDEN.with_borrow(|hidden| {
-         for channel in hidden {
-            tell(Event::ChannelUpdate, channel);
-         }
-      });
+      // They stay saved, to be hidden again once the plugin is back on.
+      let ids =
+         HIDDEN.with_borrow(|hidden| hidden.iter().map(|known| known.id).collect::<Vec<_>>());
+      for id in ids {
+         let _ = put_back(id).await;
+      }
    }
 
    async fn gateway_event(_tag: Hook, _payload: &Payload) {
