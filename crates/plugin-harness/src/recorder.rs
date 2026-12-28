@@ -24,7 +24,10 @@ use std::{
       MutexGuard,
       PoisonError,
    },
-   time::Duration,
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
 use phoenix_hook::image::Image;
@@ -124,6 +127,8 @@ struct State {
    replies:  Vec<ScriptedReply>,
    requests: Vec<Api>,
    toasts:   Vec<String>,
+   /// The gateway events the plugins fed Discord, by name, with their payloads.
+   fed:      Vec<(String, String)>,
    /// The links the plugins opened in the browser.
    opened:   Vec<String>,
    /// The channels the plugins opened the voice message recorder in.
@@ -315,6 +320,7 @@ impl Recorder {
             replies:  Vec::new(),
             requests: Vec::new(),
             toasts:   Vec::new(),
+            fed:      Vec::new(),
             opened:   Vec::new(),
             voice:    Vec::new(),
             copied:   Vec::new(),
@@ -606,6 +612,10 @@ impl Recorder {
 
    pub fn toasts(&self) -> Vec<String> {
       self.with(|state| state.toasts.clone())
+   }
+
+   pub fn take_fed(&self) -> Vec<(String, String)> {
+      self.with(|state| std::mem::take(&mut state.fed))
    }
 
    fn keep(&self, what: String) {
@@ -919,6 +929,10 @@ impl Platform for Recorder {
 
    fn front_account(&self) -> FrontAccount {
       self.with(|state| FrontAccount::User(state.front))
+   }
+
+   fn deliver(&self, event: &str, data: &str, _expires: Instant) {
+      self.with(|state| state.fed.push((event.to_owned(), data.to_owned())));
    }
 
    fn only_account(&self, user: u64) -> bool {
