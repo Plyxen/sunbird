@@ -2533,7 +2533,7 @@ impl App {
    }
 
    /// The gateway events the plugin fed Discord since the last call, by name,
-   /// with their payloads.
+   /// with their payloads as it gave them.
    ///
    /// # Panics
    ///
@@ -2544,7 +2544,12 @@ impl App {
          .take_fed()
          .into_iter()
          .map(|(event, data)| {
-            let data = serde_json::from_str(&data).expect("the plugin feeds Discord JSON");
+            let mut data = serde_json::from_str::<serde_json::Value>(&data)
+               .expect("the plugin feeds Discord JSON");
+            // The runtime's own mark.
+            if let Some(fields) = data.as_object_mut() {
+               fields.remove("sunbird_queued");
+            }
             (event, data)
          })
          .collect()

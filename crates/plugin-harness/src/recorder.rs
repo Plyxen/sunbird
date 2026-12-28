@@ -935,6 +935,16 @@ impl Platform for Recorder {
       self.with(|state| state.fed.push((event.to_owned(), data.to_owned())));
    }
 
+   fn signed_in(&self) -> Vec<u64> {
+      self.with(|state| {
+         let mut users = vec![state.front];
+         if state.parallel && state.front != ACCOUNT {
+            users.push(ACCOUNT);
+         }
+         users
+      })
+   }
+
    fn only_account(&self, user: u64) -> bool {
       self.with(|state| !state.parallel && state.front == user)
    }
