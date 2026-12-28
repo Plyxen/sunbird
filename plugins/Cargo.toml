@@ -39,6 +39,7 @@ members  = [
   "gif-paste",
   "gif-shuffle",
   "global-badges",
+  "hide-channels",
   "hide-composer-buttons",
   "hide-media",
   "horizontal-server-list",
