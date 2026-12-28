@@ -117,13 +117,14 @@ scenario!(
    |app| {
       let (server, channel) = hidden(app);
 
+      app.reply_with(read(channel), 200, &named(server, channel, "news"));
       app.event_before_reply(
          Event::ChannelUpdate,
-         &named(server, channel, "news").to_string(),
+         &named(server, channel, "general").to_string(),
       );
       app.pick(0);
       app.server_actions()[0].press(server);
-      assert_eq!(fed(app), [told("CHANNEL_UPDATE", "news")]);
+      assert_eq!(fed(app), [told("CHANNEL_UPDATE", "general")]);
    }
 );
 
@@ -152,6 +153,8 @@ scenario!(
          told("CHANNEL_UPDATE", "general"),
          told("CHANNEL_DELETE", "general"),
       ]);
+      app.turn(true);
+      assert_eq!(fed(app), [told("CHANNEL_DELETE", "general")]);
    }
 );
 
