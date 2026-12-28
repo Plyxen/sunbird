@@ -195,17 +195,23 @@ async fn hide(id: u64) {
    });
 }
 
+fn known(id: u64) -> Option<Channel> {
+   HIDDEN.with_borrow(|hidden| hidden.iter().find(|known| known.id == id).cloned())
+}
+
 /// Puts hidden channel `id` back as Discord has it now, or as last known when
 /// Discord doesn't say. `Err` says why it stays away.
 async fn put_back(id: u64) -> Result<(), String> {
+   let before = known(id);
    let answer = ask(id).await;
-   let known = HIDDEN.with_borrow(|hidden| hidden.iter().find(|known| known.id == id).cloned());
-   let Some(mut channel) = known else {
+   let Some(mut channel) = known(id) else {
       return Ok(());
    };
+   // An update that came while Discord answered is the newer one.
+   let updated = before.is_none_or(|before| before.json != channel.json);
    match answer {
       // What was posted meanwhile makes it unread again.
-      Answer::Now(json) => channel = Channel::read(&json).unwrap_or(channel),
+      Answer::Now(json) if !updated => channel = Channel::read(&json).unwrap_or(channel),
       Answer::Gone => {
          forget(id);
          return Err(format!(
@@ -213,7 +219,7 @@ async fn put_back(id: u64) -> Result<(), String> {
             channel.label
          ));
       },
-      Answer::Silent => {},
+      Answer::Now(_) | Answer::Silent => {},
    }
    if tell(Event::ChannelUpdate, &channel) {
       Ok(())
@@ -322,10 +328,16 @@ impl Plugin for HideChannels {
 
    async fn stopping() {
       // They stay saved, to be hidden again once the plugin is back on.
-      let ids =
-         HIDDEN.with_borrow(|hidden| hidden.iter().map(|known| known.id).collect::<Vec<_>>());
-      for id in ids {
-         let _ = put_back(id).await;
+      let hidden = HIDDEN.with_borrow(Vec::clone);
+      // All of them first, since Discord may not answer in the time left.
+      for channel in &hidden {
+         tell(Event::ChannelUpdate, channel);
+      }
+      for channel in hidden {
+         let _ = put_back(channel.id).await;
+         if known(channel.id).is_none() {
+            tell(Event::ChannelDelete, &channel);
+         }
       }
    }
 

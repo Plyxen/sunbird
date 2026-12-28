@@ -1412,6 +1412,11 @@ impl App {
       RECORDER.before_answer(self.session.delivery(frame(Event::MessageUpdate, json)));
    }
 
+   /// Delivers `event` with `json` while Discord answers the next request.
+   pub fn event_before_reply(&self, event: Event, json: &str) {
+      RECORDER.before_answer(self.session.delivery(frame(event, json)));
+   }
+
    /// The row the plugin added to the message menu.
    ///
    /// # Panics

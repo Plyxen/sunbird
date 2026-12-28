@@ -85,7 +85,10 @@ scenario!(hides_again_whenever_discord_lists_the_channels, |app| {
    let (server, _) = hidden(app);
 
    app.turn(false);
-   assert_eq!(fed(app), [told("CHANNEL_UPDATE", "general")]);
+   assert_eq!(fed(app), [
+      told("CHANNEL_UPDATE", "general"),
+      told("CHANNEL_UPDATE", "general"),
+   ]);
    app.turn(true);
    assert_eq!(fed(app), [told("CHANNEL_DELETE", "general")]);
    app.change(Change::SignedIn);
@@ -104,9 +107,25 @@ scenario!(keeps_an_update_for_when_the_channel_is_shown, |app| {
    assert!(!app.takes(Event::ChannelUpdate, &update(channel)));
    assert!(app.takes(Event::ChannelUpdate, &update(server.channel())));
    app.reply(read(channel), 500);
-   app.turn(false);
+   app.pick(0);
+   app.server_actions()[0].press(server);
    assert_eq!(fed(app), [told("CHANNEL_UPDATE", "news")]);
 });
+
+scenario!(
+   keeps_an_update_that_comes_while_the_channel_is_read,
+   |app| {
+      let (server, channel) = hidden(app);
+
+      app.event_before_reply(
+         Event::ChannelUpdate,
+         &named(server, channel, "news").to_string(),
+      );
+      app.pick(0);
+      app.server_actions()[0].press(server);
+      assert_eq!(fed(app), [told("CHANNEL_UPDATE", "news")]);
+   }
+);
 
 scenario!(leaves_out_a_channel_that_is_gone, |app| {
    let (server, channel) = hidden(app);
@@ -122,13 +141,19 @@ scenario!(leaves_out_a_channel_that_is_gone, |app| {
    assert!(!app.server_actions()[0].shown_on(server));
 });
 
-scenario!(turns_off_without_a_channel_that_is_gone, |app| {
-   let (_, channel) = hidden(app);
+scenario!(
+   shows_the_channels_before_discord_answers_when_turned_off,
+   |app| {
+      let (_, channel) = hidden(app);
 
-   app.reply(read(channel), 404);
-   app.turn(false);
-   assert!(fed(app).is_empty());
-});
+      app.reply(read(channel), 404);
+      app.turn(false);
+      assert_eq!(fed(app), [
+         told("CHANNEL_UPDATE", "general"),
+         told("CHANNEL_DELETE", "general"),
+      ]);
+   }
+);
 
 scenario!(asks_every_account_before_a_channel_is_gone, |app| {
    let (server, channel) = hidden(app);
