@@ -68,6 +68,8 @@ struct Channel {
    label:  String,
    /// As Discord last described it, which is what puts it back.
    json:   String,
+   /// How often Discord updated it since it was hidden.
+   edits:  u32,
 }
 
 impl Channel {
@@ -87,6 +89,7 @@ impl Channel {
             _ => format!("#{name}"),
          },
          json:   channel.to_text(),
+         edits:  0,
       })
    }
 }
@@ -199,32 +202,34 @@ fn known(id: u64) -> Option<Channel> {
    HIDDEN.with_borrow(|hidden| hidden.iter().find(|known| known.id == id).cloned())
 }
 
+enum Shown {
+   Back,
+   /// No signed-in account can see it.
+   Gone,
+   Refused,
+}
+
 /// Puts hidden channel `id` back as Discord has it now, or as last known when
-/// Discord doesn't say. `Err` says why it stays away.
-async fn put_back(id: u64) -> Result<(), String> {
-   let before = known(id);
+/// Discord doesn't say.
+async fn put_back(id: u64) -> Shown {
+   let before = known(id).map(|channel| channel.edits);
    let answer = ask(id).await;
    let Some(mut channel) = known(id) else {
-      return Ok(());
+      return Shown::Back;
    };
-   // An update that came while Discord answered is the newer one.
-   let updated = before.is_none_or(|before| before.json != channel.json);
    match answer {
-      // What was posted meanwhile makes it unread again.
-      Answer::Now(json) if !updated => channel = Channel::read(&json).unwrap_or(channel),
-      Answer::Gone => {
-         forget(id);
-         return Err(format!(
-            "{} was deleted, or you can't see it any more",
-            channel.label
-         ));
+      // An update that came while Discord answered is the newer one. What was
+      // posted meanwhile makes the channel unread again.
+      Answer::Now(json) if before == Some(channel.edits) => {
+         channel = Channel::read(&json).unwrap_or(channel);
       },
+      Answer::Gone => return Shown::Gone,
       Answer::Now(_) | Answer::Silent => {},
    }
    if tell(Event::ChannelUpdate, &channel) {
-      Ok(())
+      Shown::Back
    } else {
-      Err(format!("Couldn't show {}", channel.label))
+      Shown::Refused
    }
 }
 
@@ -235,10 +240,17 @@ fn forget(id: u64) {
    });
 }
 
-async fn show(id: u64) {
-   match put_back(id).await {
-      Ok(()) => forget(id),
-      Err(why) => toast(&why),
+async fn show(channel: &Channel) {
+   let label = &channel.label;
+   match put_back(channel.id).await {
+      Shown::Back => forget(channel.id),
+      Shown::Gone => {
+         forget(channel.id);
+         toast(&format!(
+            "{label} was deleted, or you can't see it any more"
+         ));
+      },
+      Shown::Refused => toast(&format!("Couldn't show {label}")),
    }
 }
 
@@ -259,11 +271,11 @@ async fn list(server: u64) {
    };
    let picked = picked as usize;
    if picked < channels.len() {
-      show(channels[picked].id).await;
+      show(&channels[picked]).await;
       return;
    }
-   for channel in channels {
-      show(channel.id).await;
+   for channel in &channels {
+      show(channel).await;
    }
 }
 
@@ -334,8 +346,7 @@ impl Plugin for HideChannels {
          tell(Event::ChannelUpdate, channel);
       }
       for channel in hidden {
-         let _ = put_back(channel.id).await;
-         if known(channel.id).is_none() {
+         if matches!(put_back(channel.id).await, Shown::Gone) {
             tell(Event::ChannelDelete, &channel);
          }
       }
@@ -348,13 +359,14 @@ impl Plugin for HideChannels {
    /// An update to a hidden channel would bring it back, so it only changes
    /// the copy kept.
    fn rewrite(_tag: Hook, payload: &Payload) -> Verdict {
-      let Some(now) = Channel::read(&payload.json()) else {
+      let Some(mut now) = Channel::read(&payload.json()) else {
          return Verdict::Keep;
       };
       HIDDEN.with_borrow_mut(|hidden| {
          let Some(known) = hidden.iter_mut().find(|known| known.id == now.id) else {
             return Verdict::Keep;
          };
+         now.edits = known.edits + 1;
          *known = now;
          save(hidden);
          Verdict::Drop
