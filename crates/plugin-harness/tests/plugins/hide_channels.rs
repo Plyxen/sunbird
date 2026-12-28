@@ -60,7 +60,7 @@ scenario!(hides_a_channel_until_it_is_picked, |app| {
    app.reply_with(read(channel), 200, &named(server, channel, "news"));
    app.pick(0);
    show.press(server);
-   assert_eq!(fed(app), [told("CHANNEL_CREATE", "news")]);
+   assert_eq!(fed(app), [told("CHANNEL_UPDATE", "news")]);
    assert!(!show.shown_on(server));
 });
 
@@ -74,8 +74,8 @@ scenario!(shows_every_hidden_channel_at_once, |app| {
    app.pick(2);
    app.server_actions()[0].press(server);
    assert_eq!(fed(app), [
-      told("CHANNEL_CREATE", "art"),
-      told("CHANNEL_CREATE", "general"),
+      told("CHANNEL_UPDATE", "art"),
+      told("CHANNEL_UPDATE", "general"),
    ]);
 });
 
@@ -83,7 +83,7 @@ scenario!(hides_again_whenever_discord_lists_the_channels, |app| {
    hidden(app);
 
    app.turn(false);
-   assert_eq!(fed(app), [told("CHANNEL_CREATE", "general")]);
+   assert_eq!(fed(app), [told("CHANNEL_UPDATE", "general")]);
    app.turn(true);
    assert_eq!(fed(app), [told("CHANNEL_DELETE", "general")]);
    app.change(Change::SignedIn);
@@ -97,7 +97,7 @@ scenario!(keeps_an_update_for_when_the_channel_is_shown, |app| {
    assert!(!app.takes(Event::ChannelUpdate, &update(channel)));
    assert!(app.takes(Event::ChannelUpdate, &update(server.channel())));
    app.turn(false);
-   assert_eq!(fed(app), [told("CHANNEL_CREATE", "news")]);
+   assert_eq!(fed(app), [told("CHANNEL_UPDATE", "news")]);
 });
 
 scenario!(leaves_out_a_channel_that_is_gone, |app| {

@@ -2522,13 +2522,14 @@ impl App {
       Some(serde_json::from_str(&taken).expect("the plugin leaves a message"))
    }
 
-   /// Whether Discord takes `event` with `json`, `false` when the plugin keeps
-   /// it from Discord.
+   /// Whether Discord takes `event` with `json` unchanged, `false` when the
+   /// plugin keeps it from Discord.
    #[must_use]
    pub fn takes(&self, event: Event, json: &str) -> bool {
       while self.session.taken().is_some() {}
       self.gateway_json(event, json);
-      self.session.taken().is_some()
+      // What the plugin fed Discord goes in with the event.
+      std::iter::from_fn(|| self.session.taken()).any(|taken| taken == json)
    }
 
    /// The gateway events the plugin fed Discord since the last call, by name,

@@ -1,6 +1,6 @@
 //! Hides channels by telling this client alone that they were deleted, and
-//! shows them by telling it they were created. Discord's servers hear of
-//! neither.
+//! shows them by telling it they were updated, since it marks a created one as
+//! new. Discord's servers hear of neither.
 
 use std::cell::RefCell;
 
@@ -182,7 +182,7 @@ async fn show(mut channel: Channel) {
          channel.label
       ));
    } else {
-      tell(Event::ChannelCreate, &channel);
+      tell(Event::ChannelUpdate, &channel);
    }
 }
 
@@ -273,7 +273,7 @@ impl Plugin for HideChannels {
    async fn stopping() {
       HIDDEN.with_borrow(|hidden| {
          for channel in hidden {
-            tell(Event::ChannelCreate, channel);
+            tell(Event::ChannelUpdate, channel);
          }
       });
    }
