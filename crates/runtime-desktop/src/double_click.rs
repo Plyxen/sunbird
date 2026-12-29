@@ -358,7 +358,7 @@ fn wasm_item(message: u64, modifiers: phoenix_runtime::TapModifiers) -> Option<T
       item:        item.to_owned(),
       // Elsewhere such a tap replies without a ping, which it keeps doing when
       // replies start that way and Shift would turn the ping on.
-      shift_reply: ((cfg!(all(x86_desktop, target_os = "linux"))
+      shift_reply: ((cfg!(all(x86_desktop, any(windows, target_os = "linux")))
          || crate::delete_confirm::replies_are_quiet())
          && tap.consume_shift)
          .then_some(message),
