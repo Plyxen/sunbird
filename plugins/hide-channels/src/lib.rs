@@ -247,9 +247,7 @@ async fn latest(channel: &Channel) -> Option<Channel> {
    match answer {
       // An update that came while Discord answered is the newer one. What was
       // posted meanwhile makes the channel unread again.
-      Answer::Now(json) if known.edits == edits => {
-         Some(Channel::read(&json).unwrap_or(known))
-      },
+      Answer::Now(json) if known.edits == edits => Some(Channel::read(&json).unwrap_or(known)),
       Answer::Gone => None,
       Answer::Now(_) | Answer::Silent => Some(known),
    }
