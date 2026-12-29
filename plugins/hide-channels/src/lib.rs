@@ -232,20 +232,22 @@ async fn hide(id: u64) {
 /// `channel` as Discord has it now, or as last known when Discord doesn't say.
 /// `None` when no signed-in account can see it.
 async fn latest(channel: &Channel) -> Option<Channel> {
+   let saved = || {
+      HIDDEN.with_borrow(|hidden| {
+         hidden
+            .iter()
+            .find(|known| known.id == channel.id)
+            .unwrap_or(channel)
+            .clone()
+      })
+   };
+   let edits = saved().edits;
    let answer = ask(channel.id).await;
-   let known = HIDDEN.with_borrow(|hidden| {
-      hidden
-         .iter()
-         .find(|known| known.id == channel.id)
-         .unwrap_or(channel)
-         .clone()
-   });
+   let known = saved();
    match answer {
       // An update that came while Discord answered is the newer one. What was
       // posted meanwhile makes the channel unread again.
-      Answer::Now(json) if known.edits == channel.edits => {
-         Some(Channel::read(&json).unwrap_or(known))
-      },
+      Answer::Now(json) if known.edits == edits => Some(Channel::read(&json).unwrap_or(known)),
       Answer::Gone => None,
       Answer::Now(_) | Answer::Silent => Some(known),
    }
