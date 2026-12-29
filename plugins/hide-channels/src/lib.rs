@@ -22,6 +22,8 @@ use sunbird::plugin::{
       write,
    },
    rewrite::{
+      ApplyError,
+      apply,
       enqueue,
       intercept,
    },
@@ -70,6 +72,8 @@ struct Channel {
    json:   String,
    /// How often Discord updated it since it was hidden.
    edits:  u32,
+   /// It is on its way back to Discord.
+   shown:  bool,
 }
 
 impl Channel {
@@ -90,7 +94,16 @@ impl Channel {
          },
          json:   channel.to_text(),
          edits:  0,
+         shown:  false,
       })
+   }
+
+   /// Without its topic, which may link where this plugin may not. Discord has
+   /// it again once it next lists the channel.
+   fn bare(&self) -> Option<String> {
+      Value::parse(&self.json)
+         .filter(|json| json.remove("topic"))
+         .map(|json| json.to_text())
    }
 }
 
@@ -113,28 +126,46 @@ fn save(hidden: &[Channel]) {
    }
 }
 
-/// Feeds this client `event` for `channel`, and answers whether it was taken.
+fn warn(event: Event, why: &str) {
+   write(
+      Level::Warn,
+      &format!("hide-channels: {}: {why}", event.name()),
+   );
+}
+
+/// Feeds this client `event` for `channel`, and answers whether it was queued.
 fn tell(event: Event, channel: &Channel) -> bool {
    let fed = enqueue(event.name(), &channel.json).or_else(|err| {
-      // A topic may link where this plugin may not. Discord has it again once
-      // it next lists the channel.
-      match Value::parse(&channel.json).filter(|json| json.remove("topic")) {
-         Some(json) => enqueue(event.name(), &json.to_text()),
-         None => Err(err),
-      }
+      channel
+         .bare()
+         .map_or(Err(err), |json| enqueue(event.name(), &json))
    });
    if let Err(err) = &fed {
-      write(
-         Level::Warn,
-         &format!("hide-channels: {}: {}", event.name(), err.name()),
-      );
+      warn(event, err.name());
    }
    fed.is_ok()
 }
 
+/// Puts `channel` back, and answers whether Discord took it, which it can't
+/// for as long as it is offline.
+async fn restore(channel: &Channel) -> bool {
+   let event = Event::ChannelUpdate;
+   let feed = async |json| apply(event.name().to_owned(), vec![json]).await.pop();
+   let mut fed = feed(channel.json.clone()).await;
+   if matches!(fed, Some(Err(ApplyError::Refused)))
+      && let Some(json) = channel.bare()
+   {
+      fed = feed(json).await;
+   }
+   if let Some(Err(err)) = &fed {
+      warn(event, err.name());
+   }
+   matches!(fed, Some(Ok(())))
+}
+
 fn hide_all() {
    HIDDEN.with_borrow(|hidden| {
-      for channel in hidden {
+      for channel in hidden.iter().filter(|channel| !channel.shown) {
          tell(Event::ChannelDelete, channel);
       }
    });
@@ -198,38 +229,25 @@ async fn hide(id: u64) {
    });
 }
 
-fn known(id: u64) -> Option<Channel> {
-   HIDDEN.with_borrow(|hidden| hidden.iter().find(|known| known.id == id).cloned())
-}
-
-enum Shown {
-   Back,
-   /// No signed-in account can see it.
-   Gone,
-   Refused,
-}
-
-/// Puts hidden channel `id` back as Discord has it now, or as last known when
-/// Discord doesn't say.
-async fn put_back(id: u64) -> Shown {
-   let before = known(id).map(|channel| channel.edits);
-   let answer = ask(id).await;
-   let Some(mut channel) = known(id) else {
-      return Shown::Back;
-   };
+/// `channel` as Discord has it now, or as last known when Discord doesn't say.
+/// `None` when no signed-in account can see it.
+async fn latest(channel: &Channel) -> Option<Channel> {
+   let answer = ask(channel.id).await;
+   let known = HIDDEN.with_borrow(|hidden| {
+      hidden
+         .iter()
+         .find(|known| known.id == channel.id)
+         .unwrap_or(channel)
+         .clone()
+   });
    match answer {
       // An update that came while Discord answered is the newer one. What was
       // posted meanwhile makes the channel unread again.
-      Answer::Now(json) if before == Some(channel.edits) => {
-         channel = Channel::read(&json).unwrap_or(channel);
+      Answer::Now(json) if known.edits == channel.edits => {
+         Some(Channel::read(&json).unwrap_or(known))
       },
-      Answer::Gone => return Shown::Gone,
-      Answer::Now(_) | Answer::Silent => {},
-   }
-   if tell(Event::ChannelUpdate, &channel) {
-      Shown::Back
-   } else {
-      Shown::Refused
+      Answer::Gone => None,
+      Answer::Now(_) | Answer::Silent => Some(known),
    }
 }
 
@@ -240,18 +258,33 @@ fn forget(id: u64) {
    });
 }
 
-async fn show(channel: &Channel) {
+fn mark_shown(id: u64, shown: bool) {
+   HIDDEN.with_borrow_mut(|hidden| {
+      for known in hidden.iter_mut().filter(|known| known.id == id) {
+         known.shown = shown;
+      }
+   });
+}
+
+/// Answers whether `channel` is off the list.
+async fn show(channel: &Channel) -> bool {
    let label = &channel.label;
-   match put_back(channel.id).await {
-      Shown::Back => forget(channel.id),
-      Shown::Gone => {
-         forget(channel.id);
-         toast(&format!(
-            "{label} was deleted, or you can't see it any more"
-         ));
-      },
-      Shown::Refused => toast(&format!("Couldn't show {label}")),
+   let Some(now) = latest(channel).await else {
+      forget(channel.id);
+      toast(&format!(
+         "{label} was deleted, or you can't see it any more"
+      ));
+      return true;
+   };
+   mark_shown(channel.id, true);
+   let taken = restore(&now).await;
+   if taken {
+      forget(channel.id);
+   } else {
+      mark_shown(channel.id, false);
+      toast(&format!("Couldn't show {label}. Try again in a moment"));
    }
+   taken
 }
 
 /// Lets the user pick which of `server`'s hidden channels to show.
@@ -275,7 +308,9 @@ async fn list(server: u64) {
       return;
    }
    for channel in &channels {
-      show(channel).await;
+      if !show(channel).await {
+         return;
+      }
    }
 }
 
@@ -346,9 +381,10 @@ impl Plugin for HideChannels {
          tell(Event::ChannelUpdate, channel);
       }
       for channel in hidden {
-         if matches!(put_back(channel.id).await, Shown::Gone) {
-            tell(Event::ChannelDelete, &channel);
-         }
+         match latest(&channel).await {
+            Some(now) => tell(Event::ChannelUpdate, &now),
+            None => tell(Event::ChannelDelete, &channel),
+         };
       }
    }
 
@@ -357,13 +393,16 @@ impl Plugin for HideChannels {
    }
 
    /// An update to a hidden channel would bring it back, so it only changes
-   /// the copy kept.
+   /// the copy kept, unless the channel is on its way back.
    fn rewrite(_tag: Hook, payload: &Payload) -> Verdict {
       let Some(mut now) = Channel::read(&payload.json()) else {
          return Verdict::Keep;
       };
       HIDDEN.with_borrow_mut(|hidden| {
-         let Some(known) = hidden.iter_mut().find(|known| known.id == now.id) else {
+         let Some(known) = hidden
+            .iter_mut()
+            .find(|known| known.id == now.id && !known.shown)
+         else {
             return Verdict::Keep;
          };
          now.edits = known.edits + 1;
