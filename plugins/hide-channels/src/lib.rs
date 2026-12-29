@@ -158,7 +158,7 @@ async fn restore(channel: &Channel) -> bool {
       fed = feed(json).await;
    }
    if let Some(Err(err)) = &fed {
-      warn(event, err.name());
+      warn(event, &format!("{err:?}"));
    }
    matches!(fed, Some(Ok(())))
 }
