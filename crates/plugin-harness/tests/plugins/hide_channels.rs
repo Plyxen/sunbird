@@ -91,19 +91,27 @@ scenario!(
 );
 
 scenario!(shows_every_hidden_channel_at_once, |app| {
-   let (server, _) = hidden(app);
+   let (server, channel) = hidden(app);
    let other = server.channel();
    app.reply_with(read(other), 200, &named(server, other, "art"));
    app.channel_actions()[0].press(other);
    drop(fed(app));
 
+   // Renamed once while the first is read, and again before its own turn.
+   app.event_before_reply(
+      Event::ChannelUpdate,
+      &named(server, channel, "news").to_string(),
+   );
+   app.reply_with(read(channel), 200, &named(server, channel, "talk"));
    app.pick(2);
    app.server_actions()[0].press(server);
    next_event(app);
    assert_eq!(fed(app), [
       told("CHANNEL_UPDATE", "art"),
-      told("CHANNEL_UPDATE", "general"),
+      told("CHANNEL_UPDATE", "talk"),
    ]);
+   next_event(app);
+   assert!(!app.server_actions()[0].shown_on(server));
 });
 
 scenario!(hides_again_whenever_discord_lists_the_channels, |app| {
