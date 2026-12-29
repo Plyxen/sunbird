@@ -50,6 +50,13 @@ fn fed(app: &App) -> Vec<(String, String)> {
       .collect()
 }
 
+/// Has Discord take what the plugin queued, which it does with its next event.
+fn next_event(app: &App) {
+   let server = app.server();
+   let update = named(server, server.channel(), "other");
+   assert!(app.takes(Event::ChannelUpdate, &update.to_string()));
+}
+
 scenario!(hides_a_channel_until_it_is_picked, |app| {
    let (server, channel) = hidden(app);
    assert_eq!(app.toasts(), [
@@ -63,8 +70,25 @@ scenario!(hides_a_channel_until_it_is_picked, |app| {
    app.pick(0);
    show.press(server);
    assert_eq!(fed(app), [told("CHANNEL_UPDATE", "news")]);
+   assert!(show.shown_on(server));
+   next_event(app);
    assert!(!show.shown_on(server));
 });
+
+scenario!(
+   leaves_a_channel_on_its_way_back_when_discord_lists_it,
+   |app| {
+      let (server, channel) = hidden(app);
+      app.reply(read(channel), 500);
+      app.pick(0);
+      app.server_actions()[0].press(server);
+      assert_eq!(fed(app), [told("CHANNEL_UPDATE", "general")]);
+
+      app.change(Change::SignedIn);
+      assert!(fed(app).is_empty());
+      assert!(!app.server_actions()[0].shown_on(server));
+   }
+);
 
 scenario!(shows_every_hidden_channel_at_once, |app| {
    let (server, _) = hidden(app);
@@ -75,6 +99,7 @@ scenario!(shows_every_hidden_channel_at_once, |app| {
 
    app.pick(2);
    app.server_actions()[0].press(server);
+   next_event(app);
    assert_eq!(fed(app), [
       told("CHANNEL_UPDATE", "art"),
       told("CHANNEL_UPDATE", "general"),
