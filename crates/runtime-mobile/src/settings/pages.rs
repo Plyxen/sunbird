@@ -2,6 +2,7 @@
 
 use phoenix_runtime::{
    PluginInfo,
+   plugin_list::PluginFilter,
    repos::{
       self,
       Fetch,
@@ -31,6 +32,7 @@ use crate::settings::{
    Import,
    Press,
    Search,
+   Show,
    cards::{
       SURFACE,
       badge,
@@ -50,6 +52,7 @@ use crate::settings::{
    rows::{
       InputKind,
       button_row,
+      picked_row,
       section,
       switch_row,
       switch_widget,
@@ -71,7 +74,7 @@ use crate::settings::{
 /// The Sunbird page: general and developer switches and what this build runs.
 pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
    let enabled = plugins.iter().filter(|plugin| plugin.state.is_on()).count();
-   vec![
+   let mut sections = vec![
       section("General", vec![switch_row(
          None,
          "Expand message box",
@@ -81,34 +84,150 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
          None,
       )]),
       debug_section(),
-      section("About", vec![
-         value_row("Version", phoenix_runtime::update::VERSION),
-         value_row("Runtime", "rquickjs"),
-         value_row("Gateway hooks", "registry pointer swap"),
-         // iOS hooks nothing inline: it swaps the bridge's vtable slots.
-         value_row(
-            "Hook library",
-            if cfg!(target_os = "ios") {
-               "vtable slot swap"
-            } else {
-               "ShadowHook"
-            },
-         ),
-         value_row("Enabled", &format!("{enabled} of {}", plugins.len())),
-      ]),
-   ]
+   ];
+   #[cfg(target_os = "android")]
+   sections.extend(app_icon_sections());
+   sections.push(section("About", vec![
+      value_row("Version", phoenix_runtime::update::VERSION),
+      value_row("Runtime", "rquickjs"),
+      value_row("Gateway hooks", "registry pointer swap"),
+      // iOS hooks nothing inline: it swaps the bridge's vtable slots.
+      value_row(
+         "Hook library",
+         if cfg!(target_os = "ios") {
+            "vtable slot swap"
+         } else {
+            "ShadowHook"
+         },
+      ),
+      value_row("Enabled", &format!("{enabled} of {}", plugins.len())),
+   ]));
+   sections
 }
 
-pub fn plugins_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
-   let mut sections = vec![search_section(Search::Plugins)];
+/// Which launcher icon is on and the rows that change it, with how the change
+/// under way stands below them.
+#[cfg(target_os = "android")]
+fn app_icon_sections() -> Vec<Tree> {
+   use patcher::LauncherIcon;
+
+   use crate::app_icon::{
+      self,
+      Installed,
+      State,
+   };
+   let shown = match app_icon::installed() {
+      Installed::Ready(shown) => shown,
+      Installed::Unavailable(reason) => {
+         return vec![
+            section("App icon", Vec::new()),
+            line(reason, Color::Muted.argb()),
+         ];
+      },
+   };
+   let state = app_icon::state();
+   let press = |press| (state != State::Preparing).then_some(press);
+   let mut rows = vec![
+      value_row(
+         "Icon",
+         if shown == LauncherIcon::Discord {
+            "Discord's"
+         } else {
+            "Custom image"
+         },
+      ),
+      button_row("Choose image", ICON_FILE, press(Press::PickAppIcon), false),
+   ];
+   if shown == LauncherIcon::Custom {
+      rows.push(button_row(
+         "Use Discord's icon",
+         ICON_RELOAD,
+         press(Press::RestoreAppIcon),
+         false,
+      ));
+   }
+   let note = match &state {
+      State::Preparing => {
+         Some((
+            "Changing the icon, Android's installer opens when it is ready.",
+            Color::Muted.argb(),
+         ))
+      },
+      State::Handed => {
+         Some((
+            "Android's installer has it. Tap Update there, then open Discord again.",
+            Color::Muted.argb(),
+         ))
+      },
+      State::Failed(error) => Some((error.as_str(), Color::Error.argb())),
+      State::Idle if shown == LauncherIcon::CustomUnkept => {
+         Some((
+            "To go back to Discord's icon, patch Discord again without one.",
+            Color::Muted.argb(),
+         ))
+      },
+      State::Idle => None,
+   };
+   let mut sections = vec![section("App icon", rows)];
+   sections.extend(note.map(|(text, color)| line(text, color)));
+   sections
+}
+
+pub fn plugins_sections(plugins: &[PluginInfo], show: Show) -> Vec<Tree> {
+   let mut sections = vec![
+      search_section(Search::Plugins),
+      filter_section(Search::Plugins, show),
+   ];
    sections.extend(
       plugins
          .iter()
          .enumerate()
          .map(|(index, plugin)| plugin_card(index, plugin)),
    );
-   sections.push(empty_results("No plugins found", ICON_SEARCH));
+   let kept = plugins.is_empty() || plugins.iter().any(|plugin| show.keeps(Some(plugin)));
+   sections.push(no_plugins(show, kept));
    sections
+}
+
+impl Show {
+   /// What the filter sheet of `page` offers.
+   pub const fn choices(page: Search) -> &'static [Self] {
+      match page {
+         Search::Plugins => {
+            &[
+               Self::Plugins(PluginFilter::All),
+               Self::Plugins(PluginFilter::Enabled),
+               Self::Plugins(PluginFilter::Disabled),
+            ]
+         },
+         Search::Catalog => {
+            &[
+               Self::Plugins(PluginFilter::All),
+               Self::NotInstalled,
+               Self::Plugins(PluginFilter::Enabled),
+               Self::Plugins(PluginFilter::Disabled),
+            ]
+         },
+         Search::Themes => &[],
+      }
+   }
+
+   pub const fn label(self) -> &'static str {
+      match self {
+         Self::Plugins(filter) => filter.label(),
+         Self::NotInstalled => "Not Installed",
+      }
+   }
+
+   /// Whether a plugin shows, by its installed copy.
+   pub fn keeps(self, present: Option<&PluginInfo>) -> bool {
+      match self {
+         Self::Plugins(filter) => {
+            present.map_or(filter == PluginFilter::All, |plugin| filter.keeps(plugin))
+         },
+         Self::NotInstalled => present.is_none(),
+      }
+   }
 }
 
 const ICON_LINK: &str = "res://ic_mana_link_plus";
@@ -153,13 +272,13 @@ impl Import {
       form.push(button(action, Press::Submit(field)));
       let mut sections = vec![column(12.0, form)];
       if matches!(self, Self::Theme | Self::Icons) {
-         let press = if self == Self::Theme {
-            Press::PickTheme
+         let (label, press) = if self == Self::Theme {
+            ("Import a file or ZIP", Press::PickTheme)
          } else {
-            Press::PickIcon
+            ("Import a file", Press::PickIcon)
          };
          sections.push(section("", vec![button_row(
-            "Import a file",
+            label,
             ICON_FILE,
             Some(press),
             false,
@@ -212,6 +331,33 @@ pub(super) fn search_section(search: Search) -> Tree {
       "",
       InputKind::Text,
    )])
+}
+
+/// The row under a page's search box with its filter, which opens the others.
+fn filter_section(page: Search, show: Show) -> Tree {
+   const TITLE: &str = "Filter plugins";
+   let mut row = picked_row(show.label(), Press::OpenFilter(page));
+   row.set(
+      Prop::ACCESSIBILITY_LABEL,
+      Some(text(&format!("{TITLE}, {}", show.label()))),
+   );
+   row.set(
+      Prop::ACCESSIBILITY_ID,
+      Some(text(&format!("phoenix-{TITLE}"))),
+   );
+   section("", vec![row])
+}
+
+/// The row for when no card shows: the filter left them all out, or, when it
+/// `kept` some, the search did.
+fn no_plugins(show: Show, kept: bool) -> Tree {
+   let (title, icon) = match show {
+      Show::NotInstalled if !kept => ("Every listed plugin is installed", ICON_CHECK),
+      Show::Plugins(PluginFilter::Enabled) if !kept => ("No enabled plugins", ICON_SEARCH),
+      Show::Plugins(PluginFilter::Disabled) if !kept => ("No disabled plugins", ICON_SEARCH),
+      _ => ("No plugins found", ICON_SEARCH),
+   };
+   empty_results(title, icon)
 }
 
 pub(super) fn empty_results(title: &str, icon: &str) -> Tree {
@@ -385,12 +531,13 @@ fn sunbird_item() -> Option<Tree> {
       || "Plugin updates".to_owned(),
       |version| format!("Sunbird {version}"),
    );
-   // The IPA is signed, so iOS takes a new loader only from a reinstall.
-   let reinstall = cfg!(target_os = "ios") && update.loader.is_some();
+   let platform = phoenix_runtime::platform()?;
+   let in_app = platform.loader_updates().in_app();
+   let by_hand = update.loader.is_some() && !in_app;
    let subtitle = if busy {
       status.unwrap_or_else(|| "Updating...".to_owned())
-   } else if reinstall {
-      "Patch a new IPA on the site and install it over this one".to_owned()
+   } else if by_hand {
+      format!("To update, {}", platform.loader_update_hint())
    } else {
       let plugins = summary(&update.plugins);
       match (&update.loader, plugins) {
@@ -400,21 +547,21 @@ fn sunbird_item() -> Option<Tree> {
       }
    };
    let trailing = if busy {
-      label("Updating", 14.0, 700, Role::Brand.argb())
-   } else if reinstall {
-      pill("Site", Press::OpenSite)
+      Some(label("Updating", 14.0, 700, Role::Brand.argb()))
+   } else if by_hand {
+      cfg!(target_os = "ios").then(|| pill("Site", Press::OpenSite))
    } else {
-      pill("Update", Press::ApplyUpdate)
+      Some(pill("Update", Press::ApplyUpdate))
    };
    let mut kids = vec![heading(
       badge(Role::Positive.argb(), 0xFFFF_FFFF, 44.0, ICON_RELOAD),
       &title,
       &subtitle,
-      Some(trailing),
+      trailing,
    )];
-   // Plugins update in place, so the site's full download is only for a
-   // loader.
-   if update.loader.is_some() && !busy && !reinstall {
+   // Plugins update in place, so the site's full download is only for an
+   // in-app loader install.
+   if update.loader.is_some() && in_app && !busy {
       kids.push(row(8.0, vec![
          grow(label(
             "Or get the full download from the site",
@@ -431,15 +578,15 @@ fn sunbird_item() -> Option<Tree> {
    Some(column(12.0, kids))
 }
 
-/// The Stable/Prerelease switch. Android installs the other channel's loader
-/// in-app; an iOS loader comes only with a new IPA from the site, which
-/// patches stable, so iOS stays there.
+/// The Stable/Prerelease switch. Only installs that update their loader in-app
+/// can switch channels; iOS and externally signed Android builds stay on their
+/// build's own channel.
 fn channel_section() -> Option<Tree> {
    use phoenix_runtime::update::{
       self,
       Channel,
    };
-   if !cfg!(target_os = "android") {
+   if !phoenix_runtime::platform()?.loader_updates().in_app() {
       return None;
    }
    let chosen = update::channel();
@@ -487,6 +634,14 @@ fn discord_item() -> Option<Tree> {
    {
       use crate::discord_update::State;
       let (title, subtitle, progress, pill_text) = match crate::discord_update::state() {
+         State::Current if phoenix_runtime::developer_mode() => {
+            (
+               "Discord".to_owned(),
+               "Choose any Android version".to_owned(),
+               None,
+               "Choose",
+            )
+         },
          State::Current => return None,
          State::Available(build) => {
             (
@@ -541,13 +696,12 @@ fn discord_item() -> Option<Tree> {
    None
 }
 
-/// The site's plugins as cards with their install buttons, filtered by the
-/// search box and, when `hide_installed`, leaving out the ones installed. A
-/// bundled one cannot go.
+/// The site's plugins as cards with their install buttons. A bundled one
+/// cannot go.
 fn listed_sections(
    plugins: &[PluginInfo],
    installing: &[String],
-   hide_installed: bool,
+   show: Show,
    sources: &repos::Sources,
 ) -> Vec<Tree> {
    let listed = match phoenix_runtime::update::catalog() {
@@ -566,26 +720,21 @@ fn listed_sections(
    };
    let mut sections = vec![section("From Sunbird", Vec::new())];
    sections.extend(catalog_cards(
-      &listed,
-      plugins,
-      installing,
-      hide_installed,
-      sources,
-      None,
+      &listed, plugins, installing, show, sources, None,
    ));
    sections
 }
 
-fn catalog_cards(
+pub(super) fn catalog_cards(
    listed: &[Listed],
    plugins: &[PluginInfo],
    installing: &[String],
-   hide_installed: bool,
+   show: Show,
    sources: &repos::Sources,
    repo: Option<usize>,
 ) -> Vec<Tree> {
    let mut cards = Vec::new();
-   let mut skipped_installed = false;
+   let mut kept = false;
    for (index, plugin) in listed.iter().enumerate() {
       let present = plugins.iter().find(|other| other.name == plugin.name);
       let supported =
@@ -593,10 +742,7 @@ fn catalog_cards(
       if cfg!(target_os = "android") && !supported {
          continue;
       }
-      if hide_installed && present.is_some() {
-         skipped_installed = true;
-         continue;
-      }
+      kept |= show.keeps(present);
       // The same name can appear in multiple sources. Only the source the
       // copy came from can offer to uninstall it.
       let ours = sources.get(&plugin.name) == plugin.repo.as_ref();
@@ -605,11 +751,7 @@ fn catalog_cards(
          plugin, present, installing, ours, supported, press,
       ));
    }
-   cards.push(if skipped_installed && cards.is_empty() {
-      empty_results("Every listed plugin is installed", ICON_CHECK)
-   } else {
-      empty_results("No plugins found", ICON_SEARCH)
-   });
+   cards.push(no_plugins(show, kept || cards.is_empty()));
    cards
 }
 
@@ -658,6 +800,15 @@ fn plugin_row(
 
 fn debug_section() -> Tree {
    let debug_rows = vec![
+      #[cfg(target_os = "android")]
+      switch_row(
+         None,
+         "Developer Mode",
+         Some("Choose unverified or older Discord builds in Updater"),
+         phoenix_runtime::developer_mode(),
+         Press::ToggleDeveloperMode,
+         None,
+      ),
       switch_row(
          None,
          "Staff unlock",
@@ -723,31 +874,19 @@ pub fn install_sections(
    status: Option<&(String, i64)>,
    plugins: &[PluginInfo],
    installing: &[String],
-   hide_installed: bool,
+   show: Show,
 ) -> Vec<Tree> {
    let added = repos::list();
    let mut sections = vec![
       install_controls(added.len()),
       search_section(Search::Catalog),
-      section("", vec![switch_row(
-         None,
-         "Hide installed plugins",
-         None,
-         hide_installed,
-         Press::ToggleHideInstalled,
-         None,
-      )]),
+      filter_section(Search::Catalog, show),
    ];
    if let Some((message, color)) = status {
       sections.push(line(message, *color));
    }
    let sources = repos::sources();
-   sections.extend(listed_sections(
-      plugins,
-      installing,
-      hide_installed,
-      &sources,
-   ));
+   sections.extend(listed_sections(plugins, installing, show, &sources));
    for (at, repo) in added.iter().enumerate() {
       sections.push(section(&repo.label(), Vec::new()));
       match &repo.state {
@@ -760,7 +899,7 @@ pub fn install_sections(
                listed,
                plugins,
                installing,
-               hide_installed,
+               show,
                &sources,
                Some(at),
             ));

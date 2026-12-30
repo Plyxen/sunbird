@@ -46,7 +46,10 @@ use std::{
 };
 
 pub use haptics::observe_haptic;
-use phoenix_runtime::PluginInfo;
+use phoenix_runtime::{
+   PluginInfo,
+   plugin_list::PluginFilter,
+};
 use phoenix_themes::mobile::{
    MAX_RADIUS,
    RADIUS_STEP,
@@ -142,6 +145,10 @@ enum Press {
    /// The page that updates Discord itself, and starting that update.
    OpenDiscordUpdate,
    StartDiscordUpdate,
+   #[cfg(target_os = "android")]
+   InstallDiscord(u32),
+   #[cfg(target_os = "android")]
+   ToggleDeveloperMode,
    /// A progress bar's track, which reports its width for its fill's spring.
    Measure,
    OpenThemes,
@@ -164,12 +171,17 @@ enum Press {
    ThemeParam(usize, usize, usize),
    PickTheme,
    ToggleExpandComposer,
+   /// Picks the image to show as Discord's launcher icon, and goes back to
+   /// Discord's own. Both rebuild the installed APK, on Android only.
+   PickAppIcon,
+   RestoreAppIcon,
    ToggleStaff,
    ToggleRemoteShell,
    /// Switches between the stable and prerelease update channels.
    ToggleChannel,
-   /// Whether the install page leaves out the plugins that are already on.
-   ToggleHideInstalled,
+   /// The filter row under a page's search box, which opens the sheet of its
+   /// choices.
+   OpenFilter(Search),
    /// A plugin's row under Sunbird's in Discord's Settings list, by its id.
    PluginEntry(u64),
    Back,
@@ -209,6 +221,8 @@ enum Job {
    /// The value picked for a plugin's select setting, by its name and the
    /// setting's key: the settings can change while the sheet is open.
    Chosen(String, String, String),
+   /// The filter picked for a page, by its index in [`Show::choices`].
+   Filter(Search, usize),
    /// Something the open pages show changed.
    Refresh,
    /// Phoenix redrawn Settings for another light/dark theme.
@@ -224,15 +238,25 @@ enum Import {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Search {
+pub enum Search {
    Plugins,
    Catalog,
    Themes,
 }
 
+/// What the filter row of a page lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Show {
+   /// By the installed copy, which only `All` does without.
+   Plugins(PluginFilter),
+   NotInstalled,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Field {
    Eval,
+   #[cfg(target_os = "android")]
+   DiscordVersion,
    Install,
    ThemeUrl,
    IconUrl,
@@ -324,8 +348,12 @@ struct Settings {
    theme_status:   Option<(String, i64)>,
    /// Site plugins downloading now, whose rows offer no button meanwhile.
    installing:     Vec<String>,
-   /// Whether the install page leaves out the plugins that are already installed.
-   hide_installed: bool,
+   /// The filters picked since Discord started.
+   filters:        HashMap<Search, Show>,
+   /// The plugins each page's filter kept since it was picked, the search
+   /// changed or the page opened. They stay when a press on their card means
+   /// the filter no longer keeps them.
+   kept:           HashMap<Search, HashSet<Box<str>>>,
    /// Whether a repository is being added now. Only one is at a time.
    adding_repo:    bool,
 }
@@ -349,7 +377,8 @@ static SETTINGS: LazyLock<Mutex<Settings>> = LazyLock::new(|| {
       install_status: None,
       theme_status:   None,
       installing:     Vec::new(),
-      hide_installed: false,
+      filters:        HashMap::new(),
+      kept:           HashMap::new(),
       adding_repo:    false,
    })
 });
@@ -393,6 +422,7 @@ pub fn start() {
             | Job::PickedTheme(_)
             | Job::PickedIcon(_)
             | Job::Chosen(..)
+            | Job::Filter(..)
             | Job::Refresh
          )
          .then(phoenix_runtime::plugins);
@@ -412,6 +442,8 @@ pub fn start() {
                   .collect::<Vec<_>>();
                state.drafts.retain(|field, _| {
                   match *field {
+                     #[cfg(target_os = "android")]
+                     Field::DiscordVersion => true,
                      Field::Eval
                      | Field::Install
                      | Field::Repository
@@ -441,6 +473,8 @@ pub fn start() {
    });
    #[cfg(target_os = "android")]
    thread::spawn(|| {
+      // Reads the APK here, so the General page finds it read.
+      crate::app_icon::installed();
       // Sunbird's banner first, since a banner replaces the one showing.
       phoenix_runtime::update::check_and_notify();
       crate::discord_update::check();
@@ -519,6 +553,11 @@ pub fn repaint() {
 /// options.
 pub fn choose(plugin: String, key: String, value: String) {
    send(Job::Chosen(plugin, key, value));
+}
+
+/// Picks filter `index` of the sheet `page`'s filter row opened.
+pub fn filter(page: Search, index: usize) {
+   send(Job::Filter(page, index));
 }
 
 /// Rebuilds the open pages, for state that changed outside them.

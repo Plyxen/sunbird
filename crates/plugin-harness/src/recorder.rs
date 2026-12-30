@@ -43,6 +43,7 @@ use phoenix_runtime::{
    ImageLens,
    Look,
    LookError,
+   MenuSide,
    MenuTarget,
    MountSlot,
    Notice,
@@ -51,6 +52,7 @@ use phoenix_runtime::{
    PanelSpec,
    Picker,
    Platform,
+   SecretError,
    Share,
    ShareSources,
    ShortcutSpec,
@@ -69,6 +71,7 @@ use phoenix_runtime::{
    WasmTab,
    account::FrontAccount,
    capabilities::{
+      self,
       MobileSlot,
       MobileTweak,
    },
@@ -103,6 +106,13 @@ pub const ACCOUNT: u64 = 1;
 
 type Delivery = Box<dyn FnOnce() + Send>;
 
+/// Where a menu row was put: on `side` of Discord's own `row`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Placement {
+   pub side: MenuSide,
+   pub row:  String,
+}
+
 struct State {
    query:    Option<[Delivery; 2]>,
    answer:   Option<Delivery>,
@@ -116,6 +126,8 @@ struct State {
    host:     Host,
    /// Menu rows by the menu they sit in, with their labels and registered children.
    actions:  Vec<(MenuTarget, String, Vec<String>, u64)>,
+   /// The menu rows put beside one of Discord's own, by id.
+   placed:   BTreeMap<u64, Placement>,
    /// Buttons on message media, with their labels.
    media:    Vec<(String, u64)>,
    /// The status each scripted Discord request gets, and the body when the
@@ -130,8 +142,8 @@ struct State {
    copied:   Vec<String>,
    /// Text the plugins typed into the message box, oldest first.
    composed: Vec<String>,
-   /// What the user typed into the open channel's message box and has not sent.
-   draft:    String,
+   /// Unsent drafts survive closing their message boxes.
+   drafts:   BTreeMap<u64, String>,
    /// The banners the plugins showed, as title and body.
    banners:  Vec<(String, String)>,
    /// The themes and fonts the plugins have on.
@@ -141,6 +153,8 @@ struct State {
    file:     Option<Result<bool, UiRefusal>>,
    /// The tweaks the plugins hold.
    tweaks:   Vec<(u64, Tweak)>,
+   /// A tweak this client's build turned out to lack.
+   lacks:    Option<Tweak>,
    /// The parts of Discord the plugins keep hidden, by the host's id.
    hidden:   Vec<(u64, String)>,
    /// What sites other than Discord answer, by the start of the URL.
@@ -153,8 +167,6 @@ struct State {
    fetched:  Vec<String>,
    /// Every request the plugins made, there and to Discord, oldest first.
    raw:      Vec<RawRequest>,
-   /// The accounts the plugins named for a Discord request, oldest first.
-   asked_as: Vec<u64>,
    /// The panel drawn above the account's own, when one is.
    panel:    Option<PanelSpec>,
    /// The custom Home DM list layout when a plugin holds it.
@@ -176,6 +188,8 @@ struct State {
    pressing: VecDeque<ShortcutSpec>,
    /// The plugin's own settings page is on screen, which a recording needs.
    settings: bool,
+   /// The system's secret store, by owner and name.
+   secrets:  BTreeMap<(String, String), String>,
    discord:  Discord,
 }
 
@@ -213,7 +227,9 @@ impl Host {
       Self::Windows,
    ];
 
-   const fn desktop(self) -> bool {
+   /// Whether this client can show two composers side by side.
+   #[must_use]
+   pub const fn desktop(self) -> bool {
       match self {
          Self::Linux | Self::Macos | Self::Windows => true,
          Self::Android | Self::Ios => false,
@@ -289,6 +305,16 @@ pub struct Recorder(Mutex<Option<State>>);
 
 pub static RECORDER: Recorder = Recorder(Mutex::new(None));
 
+/// Held by Discord's network thread while it hands the client a response.
+static NETWORK: Mutex<()> = Mutex::new(());
+
+/// Runs `hand_over` as Discord's network thread hands the client a response,
+/// so nothing a plugin sends leaves before it returns.
+pub fn on_network<R>(hand_over: impl FnOnce() -> R) -> R {
+   let _network = NETWORK.lock().unwrap_or_else(PoisonError::into_inner);
+   hand_over()
+}
+
 pub fn record(line: String) {
    RECORDER.with(|state| state.trace.push(line));
 }
@@ -308,6 +334,7 @@ impl Recorder {
             kept:     BTreeSet::new(),
             host:     Host::Linux,
             actions:  Vec::new(),
+            placed:   BTreeMap::new(),
             media:    Vec::new(),
             replies:  Vec::new(),
             requests: Vec::new(),
@@ -316,13 +343,14 @@ impl Recorder {
             voice:    Vec::new(),
             copied:   Vec::new(),
             composed: Vec::new(),
-            draft:    String::new(),
+            drafts:   BTreeMap::new(),
             banners:  Vec::new(),
             looks:    Vec::new(),
             sounds:   Vec::new(),
             imported: Vec::new(),
             file:     None,
             tweaks:   Vec::new(),
+            lacks:    None,
             hidden:   Vec::new(),
             web:          Vec::new(),
             voice_status: BTreeMap::new(),
@@ -331,7 +359,6 @@ impl Recorder {
             parallel: false,
             fetched:  Vec::new(),
             raw:      Vec::new(),
-            asked_as: Vec::new(),
             panel:    None,
             dm_list:  None,
             lens:     None,
@@ -343,6 +370,7 @@ impl Recorder {
             global:   Vec::new(),
             pressing: VecDeque::new(),
             settings: false,
+            secrets:  BTreeMap::new(),
             discord:  Discord::default(),
          }
       }))
@@ -351,6 +379,10 @@ impl Recorder {
    /// Answers as `host`'s client from here on, refusing the calls it lacks.
    pub fn run_as(&self, host: Host) {
       self.with(|state| state.host = host);
+   }
+
+   pub fn lack(&self, tweak: Tweak) {
+      self.with(|state| state.lacks = Some(tweak));
    }
 
    pub fn on_query(&self, deliveries: [Delivery; 2]) {
@@ -407,6 +439,11 @@ impl Recorder {
       })
    }
 
+   /// Where action `id` was put.
+   pub fn action_place(&self, id: u64) -> Option<Placement> {
+      self.with(|state| state.placed.get(&id).cloned())
+   }
+
    /// The submenu labels registered on action `id`.
    pub fn action_children(&self, id: u64) -> Vec<String> {
       self.with(|state| {
@@ -455,9 +492,8 @@ impl Recorder {
       self.with(|state| state.page.clone())
    }
 
-   /// Forgets page `id` when the user closes it. The client has closed it by
-   /// then, so the runtime never asks for that itself.
-   pub fn page_dismissed(&self, id: u64) {
+   /// Takes page `id` off the screen, as Discord does when it is dismissed.
+   pub fn dismiss_page(&self, id: u64) {
       self.free(&format!("page {id}"));
       self.with(|state| state.page.take_if(|(open, _)| *open == id));
    }
@@ -507,10 +543,6 @@ impl Recorder {
 
    pub fn raw_requests(&self) -> Vec<RawRequest> {
       self.with(|state| state.raw.clone())
-   }
-
-   pub fn asked_as(&self) -> Vec<u64> {
-      self.with(|state| state.asked_as.clone())
    }
 
    pub fn pick_sound(&self, result: Result<bool, UiRefusal>) {
@@ -566,8 +598,22 @@ impl Recorder {
       self.with(|state| state.composed.clone())
    }
 
+   pub fn draft(&self, channel: Option<u64>) -> Option<String> {
+      self.with(|state| {
+         let channel = channel.or_else(|| state.discord.open())?;
+         state
+            .discord
+            .shows_composer(channel, state.host.desktop())
+            .then(|| state.drafts.get(&channel).cloned().unwrap_or_default())
+      })
+   }
+
    pub fn type_message(&self, text: &str) {
-      self.with(|state| text.clone_into(&mut state.draft));
+      self.with(|state| {
+         if let Some(channel) = state.discord.open() {
+            state.drafts.insert(channel, text.to_owned());
+         }
+      });
    }
 
    /// Whether a picker or a recording has an answer waiting.
@@ -655,6 +701,7 @@ impl Platform for Recorder {
             url:     request.url.clone(),
             headers: request.headers.clone(),
             body:    request.body.clone().unwrap_or_default(),
+            user:    None,
          });
          if let Some(user) = state.switch.take() {
             state.front = user;
@@ -694,7 +741,8 @@ impl Platform for Recorder {
 
    fn query(&self, database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
       record(format!("query {sql}"));
-      let after = if sql.contains("FROM messages") {
+      let messages = sql.contains("FROM messages");
+      let after = if messages {
          self
             .with(|state| state.query.take())
             .map(|[before, after]| {
@@ -708,6 +756,11 @@ impl Platform for Recorder {
       let result = self.with(|state| {
          if database.ends_with(format!("{ACCOUNT}/cache.sqlite")) {
             state.discord.save(database)?;
+            // This read sees the snapshot already on disk. Make the row
+            // available to the next reader before releasing the lock.
+            if messages && let Some((key, value)) = state.discord.late_message.take() {
+               state.discord.cached.insert(key, value);
+            }
          }
          phoenix_runtime::store::sqlite(database, sql, args)
       });
@@ -724,17 +777,35 @@ impl Platform for Recorder {
       headers: Vec<(String, String)>,
       body: Vec<u8>,
    ) -> Result<Response, DiscordError> {
+      let front = self.with(|state| state.front);
+      self.discord_as(front, method, path, headers, body)
+   }
+
+   fn discord_as(
+      &self,
+      user: u64,
+      method: &str,
+      path: &str,
+      headers: Vec<(String, String)>,
+      body: Vec<u8>,
+   ) -> Result<Response, DiscordError> {
+      // A phone runs the account in front alone.
+      if self.with(|state| !state.host.desktop() && state.front != user) {
+         return Err(DiscordError::NoSession);
+      }
       record(format!(
          "discord {method} {path} {}",
          String::from_utf8_lossy(&body)
       ));
       let request = Api::parse(method, path, &body).ok_or(DiscordError::Unsupported)?;
+      drop(NETWORK.lock().unwrap_or_else(PoisonError::into_inner));
       self.with(|state| {
          state.raw.push(RawRequest {
             method: method.to_owned(),
             url: path.to_owned(),
             headers,
             body,
+            user: Some(user),
          });
       });
       if let Some(deliver) = self.with(|state| state.answer.take()) {
@@ -786,6 +857,27 @@ impl Platform for Recorder {
 
    fn authorize(&self, _request: &Authorization) -> Result<String, DiscordError> {
       Err(DiscordError::Unsupported)
+   }
+
+   fn secret(&self, plugin: &str, name: &str) -> Result<Option<String>, SecretError> {
+      let key = (plugin.to_owned(), name.to_owned());
+      Ok(self.with(|state| state.secrets.get(&key).cloned()))
+   }
+
+   fn set_secret(
+      &self,
+      plugin: &str,
+      name: &str,
+      value: Option<&str>,
+   ) -> Result<(), SecretError> {
+      let key = (plugin.to_owned(), name.to_owned());
+      self.with(|state| {
+         match value {
+            Some(value) => state.secrets.insert(key, value.to_owned()),
+            None => state.secrets.remove(&key),
+         }
+      });
+      Ok(())
    }
 
    fn mark_read(&self, guilds: &[u64]) -> Result<(), DiscordError> {
@@ -847,27 +939,17 @@ impl Platform for Recorder {
       })
    }
 
+   fn cursor_screen(&self) -> Option<String> {
+      self.with(|state| {
+         matches!(state.host, Host::Windows)
+            .then(|| state.discord.go_live().cursor.clone())
+            .flatten()
+      })
+   }
+
    fn share_sources(&self) -> Result<ShareSources, DiscordError> {
       self.asked("share_sources".to_owned(), Host::windows_share)?;
       Ok(self.with(|state| state.discord.go_live().sources.clone()))
-   }
-
-   fn discord_as(
-      &self,
-      user: u64,
-      method: &str,
-      path: &str,
-      headers: Vec<(String, String)>,
-      body: Vec<u8>,
-   ) -> Result<Response, DiscordError> {
-      let front = self.with(|state| {
-         state.asked_as.push(user);
-         state.front
-      });
-      if front != user {
-         return Err(DiscordError::NoSession);
-      }
-      Platform::discord(self, method, path, headers, body)
    }
 
    fn voice(&self, action: VoiceAction) -> Result<(), DiscordError> {
@@ -908,10 +990,13 @@ impl Platform for Recorder {
    fn started(&self, _first_run: bool, _plugins: &[String]) {}
 
    fn here(&self) -> Here {
-      Here {
-         channel: self.with(|state| state.discord.open().map(|channel| channel.to_string())),
-         ..Here::default()
-      }
+      self.with(|state| {
+         Here {
+            channel: state.discord.open().map(|channel| channel.to_string()),
+            guild: state.discord.open_server().map(|server| server.to_string()),
+            ..Here::default()
+         }
+      })
    }
 
    fn refresh(&self) {}
@@ -997,7 +1082,10 @@ impl Platform for Recorder {
    fn unmount(&self, id: u64) {
       record(format!("unmount {id:?}"));
       self.free(&format!("button {id}"));
-      self.with(|state| state.icons.retain(|(held, ..)| *held != id));
+      self.with(|state| {
+         state.icons.retain(|(held, ..)| *held != id);
+         state.buttons.retain(|(.., held)| *held != id);
+      });
    }
 
    fn remove_shortcut(&self, id: u64) {
@@ -1105,7 +1193,26 @@ impl Platform for Recorder {
    fn action_removed(&self, action: &WasmAction) {
       record(format!("action_removed {action:?}"));
       self.free(&format!("action {}", action.id));
-      self.with(|state| state.actions.retain(|(.., id)| *id != action.id));
+      self.with(|state| {
+         state.actions.retain(|(.., id)| *id != action.id);
+         state.placed.remove(&action.id);
+      });
+   }
+
+   fn place_action(&self, id: u64, side: MenuSide, row: &str) -> Result<(), UiRefusal> {
+      self.asked(format!("action_placed {side:?} {row:?}"), |host| {
+         if host.desktop() {
+            capabilities::on_desktop_beside(row)
+         } else {
+            side.on_mobile(row)
+         }
+      })?;
+      let place = Placement {
+         side,
+         row: row.to_owned(),
+      };
+      self.with(|state| state.placed.insert(id, place));
+      Ok(())
    }
 
    fn gif_action_removed(&self, action: &WasmGifAction) {
@@ -1215,7 +1322,7 @@ impl Platform for Recorder {
          .filter(|pressed| {
             &*pressed.key != "escape" || pressed.ctrl || pressed.shift || pressed.alt
          });
-      Ok(Box::new(move || pressed))
+      Ok((0, Box::new(move || pressed)))
    }
 
    fn user_panels(&self) -> Result<(), UiRefusal> {
@@ -1229,15 +1336,38 @@ impl Platform for Recorder {
       Ok(())
    }
 
-   fn insert_composer(&self, text: &str) -> Result<(), UiRefusal> {
+   fn insert_composer(
+      &self,
+      target: Option<phoenix_runtime::ComposerTarget>,
+      text: &str,
+   ) -> Result<(), UiRefusal> {
       record(format!("insert_composer {text:?}"));
-      self.with(|state| state.composed.push(text.to_owned()));
-      Ok(())
+      self.with(|state| {
+         let id = target
+            .map(|t| t.channel)
+            .or_else(|| state.discord.open())
+            .ok_or(UiRefusal::Failed)?;
+         if !state.discord.shows_composer(id, state.host.desktop()) {
+            return Err(UiRefusal::Failed);
+         }
+         state.drafts.entry(id).or_default().push_str(text);
+         state.composed.push(text.to_owned());
+         Ok(())
+      })
    }
 
-   fn composer_text(&self) -> Option<String> {
+   fn composer_visible(&self, target: phoenix_runtime::ComposerTarget) -> bool {
+      self.with(|state| {
+         !std::mem::take(&mut state.discord.miss_composer_check)
+            && state
+               .discord
+               .shows_composer(target.channel, state.host.desktop())
+      })
+   }
+
+   fn composer_text(&self, target: Option<phoenix_runtime::ComposerTarget>) -> Option<String> {
       record("composer_text".to_owned());
-      self.with(|state| state.discord.open().map(|_| state.draft.clone()))
+      self.draft(target.map(|t| t.channel))
    }
 
    fn start_gesture(&self, message: u64, gesture: Gesture) -> Result<(), UiRefusal> {
@@ -1359,14 +1489,18 @@ impl Platform for Recorder {
       })
    }
 
-   fn choose(
+   fn open_choice(
       &self,
       title: Option<&str>,
       message: Option<&str>,
       options: &[ChoiceSpec],
-   ) -> Result<Option<u32>, UiRefusal> {
+   ) -> Result<phoenix_runtime::OpenChoice, UiRefusal> {
       record(format!("choose {title:?} {message:?} {options:?}"));
-      Ok(self.with(|state| state.picks.pop_front()))
+      let pick = self.with(|state| state.picks.pop_front());
+      Ok(phoenix_runtime::OpenChoice {
+         wait:    Box::new(move || Ok(pick)),
+         dismiss: Box::new(|| {}),
+      })
    }
 
    fn page_control(&self, control: PageControl) -> Result<(), UiRefusal> {
@@ -1454,8 +1588,14 @@ impl Platform for Recorder {
             return tweak.check_desktop(host.names());
          }
 
+         if matches!(host, Host::Ios) && tweak == Tweak::YoutubeEmbedAds {
+            return Err(UiRefusal::NotOnThisPlatform);
+         }
          MobileTweak::try_from(tweak).map(drop)
       })?;
+      if self.with(|state| state.lacks == Some(tweak)) {
+         return Err(UiRefusal::NotFoundInThisBuild);
+      }
 
       if let Tweak::StreamCodecs(options) = tweak {
          phoenix_runtime::codecs::ready();

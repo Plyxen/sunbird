@@ -8,12 +8,14 @@ use iced_x86::{
    DecoderOptions,
    Mnemonic,
 };
+use phoenix_hook::arm64::Insn;
 
 use crate::{
    Found,
    index::{
       Func,
       Index,
+      Isa,
       Native,
       Op,
       Reg,
@@ -26,15 +28,30 @@ use crate::{
    },
    locate::{
       ARG,
+      abi::{
+         Abi,
+         Arg::Ptr,
+      },
       arg_offset,
+      copies,
+      entry_hookable,
       framed_steps,
+      image::reads_before_writing,
       profiles::unthunk,
       regs_of,
       rows::x86_frame,
       seeded_steps,
       stack_arg,
+      stack_arity,
    },
    only,
+};
+
+mod arm64;
+
+pub use arm64::{
+   MentionRuns,
+   mention_runs,
 };
 
 /// The most the search for the run at a position spans.
@@ -141,6 +158,18 @@ fn copies_run(ix: &Index<'_>, step: &Step) -> bool {
                .decode()
                .has_rep_prefix()
          })
+}
+
+/// Byte length of the repeat move identified by `copies_run`.
+fn run_bytes(step: &Step, regs: &flow::Regs) -> Option<usize> {
+   const RCX: usize = 1;
+   let Val::Imm(count) = regs[RCX] else { return None };
+   let width = if matches!(step.native, Native::X86(Mnemonic::Movsq)) {
+      8
+   } else {
+      1
+   };
+   usize::try_from(count).ok()?.checked_mul(width)
 }
 
 /// Whether `func` copies out the style of the run its position falls in: a
@@ -251,19 +280,9 @@ fn user_link(builder: &Func<'_>, tag: isize) -> Found<(usize, u64)> {
 /// `(links, stride, kind)` from the push of a link: the list's pointer field,
 /// the record's size, and the link's place after the range in it.
 fn link_list(ix: &Index<'_>, push: &Func<'_>) -> Option<(isize, usize, isize)> {
-   const RCX: usize = 1;
    let steps = push.steps();
-   // The link's full record is copied in bytes or in 64-bit words.
    let copy = steps.iter().position(|step| copies_run(ix, step))?;
-   let Val::Imm(count) = regs_of(ix, &steps)[copy][RCX] else {
-      return None;
-   };
-   let width = if matches!(steps[copy].native, Native::X86(Mnemonic::Movsq)) {
-      8
-   } else {
-      1
-   };
-   let stride = usize::try_from(count).ok()?.checked_mul(width)?;
+   let stride = run_bytes(&steps[copy], &regs_of(ix, &steps)[copy])?;
    if stride < 32 {
       return None;
    }
@@ -350,6 +369,9 @@ pub fn member_group(ix: &Index<'_>, text_color: usize) -> Found<MemberGroup> {
          arg_offset(value) == Some(0)
             || matches!(value, Val::Spilled { slot, bias: 0 } if spills.contains(&slot))
       };
+      if let Native::Arm64(Insn::Cbz { rt, .. }) = step.native {
+         return held(rt);
+      }
       match step.op {
          Op::Cmp { reg, value: 0 } => held(reg),
          Op::Test {
@@ -392,11 +414,15 @@ pub fn member_group(ix: &Index<'_>, text_color: usize) -> Found<MemberGroup> {
             .and_then(|func| func.call(0))
             .is_ok_and(|first| first.start == convert)
       })
-      .map(|(site, _)| site)
       .collect();
+   let (color, setter) = only(colors, "the role header's text color")?;
+   if ix.isa == Isa::Aarch64 {
+      entry_hookable(ix, header.start)?;
+      arm64::hookable_call(ix, color, setter)?;
+   }
    Ok(MemberGroup {
       header: header.start,
-      color:  only(colors, "the role header's text color")?,
+      color,
    })
 }
 
@@ -568,7 +594,7 @@ pub struct VoiceName {
    /// The row's call of `fn(out, node, &State) -> out` that picks one, where
    /// a state opens with a `&bool` for the slot's color and that slot's
    /// address. The rest are offsets of the row's slots from
-   /// [`super::Frame::of`].
+   /// [`super::Frame::of`], or on arm64 from the state.
    pub site:   usize,
    /// The color, `0xRRGGBBAA`.
    pub color:  isize,
@@ -584,6 +610,9 @@ const VOICE_NAME: &[u8] = b"voice-user-name-leaf";
 /// [`VoiceName`], from the row's call that hands the person and the color on
 /// and the call before it that takes the color's address.
 pub fn voice_name(ix: &Index<'_>) -> Found<VoiceName> {
+   if ix.isa == Isa::Aarch64 {
+      return arm64::voice_name(ix);
+   }
    // More than one view can use this element ID. Require a single row
    // with the matching user, server and name color layout.
    crate::locate::one_decoded("the voice user row", ix.literal(VOICE_NAME), |row| {
@@ -633,6 +662,194 @@ fn voice_row(ix: &Index<'_>, row: Func<'_>) -> Found<VoiceName> {
       guild,
       user,
    })
+}
+
+/// The name of someone in voice, as newer builds draw it under their channel.
+///
+/// The row hands the name's colors to a view of its own, which is drawn again
+/// only when the color it picks, the text or the person's look changes.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct VoiceView {
+   /// The row's call of `fn(out, id, style, &mut Look, &mut Person) -> out`
+   /// that makes the view.
+   pub site:   usize,
+   /// The first of the three `0xRRGGBBAA` in a row in the look that the view
+   /// picks from.
+   pub colors: isize,
+   /// The person's `0xRRGGBBAA`, after the user's id and the server's.
+   pub color:  isize,
+}
+
+/// [`VoiceView`], or `None` on a build whose only row is [`voice_name`]'s.
+pub fn voice_view(ix: &Index<'_>) -> Found<Option<VoiceView>> {
+   let mut rows = ix
+      .literal(VOICE_NAME)
+      .into_iter()
+      .filter(|&row| voice_row(ix, row).is_err())
+      .peekable();
+   if rows.peek().is_none() {
+      return Ok(None);
+   }
+   crate::locate::one_decoded("the voice user view", rows, |row| view_row(ix, &row)).map(Some)
+}
+
+fn view_row(ix: &Index<'_>, row: &Func<'_>) -> Found<VoiceView> {
+   let steps = framed_steps(row);
+   let regs = regs_of(ix, &steps);
+   let named = steps
+      .iter()
+      .position(|step| {
+         matches!(step.op, Op::Addr { target, .. }
+            if ix.image.read(target, VOICE_NAME.len()) == Some(VOICE_NAME))
+      })
+      .ok_or("the voice user view has no name")?;
+   let found = (named..steps.len())
+      .filter_map(|call| {
+         let target = row.callee(&steps[call])?;
+         let (colors, color) = view_args(ix, &steps, &regs, named, call, target)?;
+         Some((steps[call].at, colors, color))
+      })
+      .collect();
+   let (site, colors, color) = only(found, "the call that makes the voice user's name")?;
+   Ok(VoiceView {
+      site,
+      colors,
+      color,
+   })
+}
+
+/// The constructor copies the last two arguments into adjacent slots, then
+/// copies both together. Follow the source of each copy, including the fifth
+/// argument passed on the stack on Windows.
+fn view_sizes(ix: &Index<'_>, target: usize) -> Option<(isize, isize)> {
+   const RSI: usize = 6;
+   const RDI: usize = 7;
+   let make = ix.func(target).ok()?;
+   // MakeView forwards the return slot and four pointers. Reject a new
+   // stack argument or a sixth register argument on System V.
+   if stack_arity(ix, &make).is_some_and(|n| n > 5)
+      || ix.isa.arg(5).is_some_and(|reg| {
+         reads_before_writing(ix.isa, Some(ix.image), &make.flat_steps(), reg)
+      })
+   {
+      return None;
+   }
+   Abi::sret(&[Ptr; 4]).check(ix, "voice user view", target).ok()?;
+   let mut seeds = vec![(ix.isa.arg(3)?, 0)];
+   if let Some(reg) = ix.isa.arg(4) {
+      seeds.push((reg, ARG));
+   }
+   let steps = seeded_steps(ix, make.steps(), &seeds);
+   let regs = regs_of(ix, &steps);
+   let blocks = copies(ix, &steps, &regs);
+   let look = blocks.iter().find(|copy| copy.src == Val::Stack(ARG))?;
+   let Val::Stack(start) = look.dest else { return None };
+   let len = isize::try_from(look.len).ok()?;
+   let next = start.checked_add(len)?;
+   let person = (look.step + 1..steps.len()).find(|&at| copies_run(ix, &steps[at]))?;
+   let before = &regs[person];
+   let from_person = match before[RSI] {
+      Val::Stack(at) => ix.isa.arg(4).is_some() && at == 2 * ARG,
+      Val::Spilled { slot, bias: 0 } => stack_arg(ix, slot) == Some(4),
+      _ => false,
+   };
+   if !from_person || before[RDI] != Val::Stack(next) {
+      return None;
+   }
+   let bytes = run_bytes(&steps[person], before)?;
+   let total = look.len.checked_add(bytes)?;
+   blocks
+      .iter()
+      .any(|copy| copy.step > person && copy.src == look.dest && copy.len == total)
+      .then_some((len, isize::try_from(bytes).ok()?))
+}
+
+/// Where the look and the person that `call` takes keep their colors, when
+/// both are about the user whose id the row gives the name's element.
+fn view_args(
+   ix: &Index<'_>,
+   steps: &[Step],
+   regs: &[flow::Regs],
+   named: usize,
+   call: usize,
+   target: usize,
+) -> Option<(isize, isize)> {
+   /// Where Win64 passes the fifth argument.
+   const FIFTH: isize = 0x20;
+   let framed = |at: usize, reg: Reg| {
+      match regs[at][usize::from(reg)] {
+         Val::Stack(slot) => Some(slot),
+         _ => None,
+      }
+   };
+   // All five pointers are into the row's frame. Check the register
+   // arguments before collecting stores for a possible match.
+   let arg = |index: usize| framed(call, ix.isa.arg(index)?);
+   let (_, id, _, look) = (arg(0)?, arg(1)?, arg(2)?, arg(3)?);
+   let stores = (named..call)
+      .filter_map(|at| {
+         match steps[at].op {
+            Op::Store {
+               value: Value::Reg(reg),
+               base,
+               offset,
+               size,
+            } => Some((framed(at, base)? + offset, size, at, reg)),
+            _ => None,
+         }
+      })
+      .collect::<Vec<_>>();
+   let word_at = |slot: isize| {
+      stores
+         .iter()
+         .rfind(|&&(to, size, ..)| to == slot && size == 8)
+         .map(|&(.., at, reg)| (at, reg))
+   };
+   // Two stores hold one value when no step between wrote the register.
+   let value = |slot: isize| {
+      let (at, reg) = word_at(slot)?;
+      let volatile = ix.isa.caller_saved() & (1 << reg) != 0;
+      let written = steps[..at]
+         .iter()
+         .rposition(|step| step.writes >> reg & 1 == 1 || (volatile && flow::calls(step)));
+      Some((reg, written))
+   };
+   let colors = |of: isize, len: isize| {
+      let last = of.checked_add(len)?.checked_sub(4)?;
+      let mut colors = stores
+         .iter()
+         .filter(|&&(to, size, ..)| size == 4 && (of..=last).contains(&to))
+         .map(|&(to, ..)| to)
+         .collect::<Vec<_>>();
+      colors.sort_unstable();
+      colors.dedup();
+      Some(colors)
+   };
+
+   let person = if ix.isa.arg(4).is_some() {
+      arg(4)?
+   } else {
+      let (at, reg) = word_at(framed(call, ix.isa.sp())? + FIFTH)?;
+      framed(at, reg)?
+   };
+   let (look_size, person_size) = view_sizes(ix, target)?;
+   let (&[first, second, third], &[color]) =
+      (&*colors(look, look_size)?, &*colors(person, person_size)?)
+   else {
+      return None;
+   };
+   if first < look + 16 || color < person + 16 {
+      return None;
+   }
+   let user = value(id + ID_NUMBER)?;
+   let guild = value(color - 8)?;
+   (second == first + 4
+      && third == first + 8
+      && value(color - 16) == Some(user)
+      && value(first - 8) == Some(user)
+      && value(first - 16) == Some(guild)
+      && user != guild)
+      .then_some((first - look, color - person))
 }
 
 /// The slot of `frame` that `steps[at]` finds `reg` loaded from.
@@ -752,19 +969,21 @@ fn picks_color(ix: &Index<'_>, func: usize) -> bool {
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct DialogName {
    pub avatar: usize,
-   pub user:   isize,
+   /// Where the person `avatar` takes keeps the user's id, or `None` when it
+   /// takes the id itself.
+   pub user:   Option<isize>,
    pub site:   usize,
 }
 
 pub fn reactor_name(ix: &Index<'_>) -> Found<DialogName> {
-   dialogs(ix).map(|pair| pair[0])
+   dialog_name(ix, false)
 }
 
 pub fn voter_name(ix: &Index<'_>) -> Found<DialogName> {
-   dialogs(ix).map(|pair| pair[1])
+   dialog_name(ix, true)
 }
 
-fn dialogs(ix: &Index<'_>) -> Found<[DialogName; 2]> {
+fn dialog_name(ix: &Index<'_>, poll: bool) -> Found<DialogName> {
    const NAME: &[u8] = b"reactor-name";
    let reactor = ix.literal(NAME).one("the reactor row")?;
    let steps = reactor.flat_steps();
@@ -790,7 +1009,7 @@ fn dialogs(ix: &Index<'_>) -> Found<[DialogName; 2]> {
       .source("poll_voters.rs")
       .filter(|row| row.calls_at().windows(2).any(name))
       .one("the poll voter row")?;
-   let second = ix.isa.arg(1).ok_or("no second argument register")?;
+   let second = ix.isa.slot_arg(0).ok_or("no second argument register")?;
    let calls = voter.calls();
    // Both dialogs call the same avatar builder with the person second.
    // Its first word read from the person follows the two-word display name.
@@ -830,9 +1049,21 @@ fn dialogs(ix: &Index<'_>) -> Found<[DialogName; 2]> {
             .collect(),
          "avatar call",
       )?;
-      Ok::<_, String>(DialogName { avatar, user, site })
+      Ok::<_, String>(DialogName {
+         avatar,
+         user: Some(user),
+         site,
+      })
    };
-   Ok([row(reactor)?, row(voter)?])
+   let found = row(if poll { voter } else { reactor })?;
+   if ix.isa == Isa::Aarch64 {
+      arm64::hookable_call(ix, found.site, line)?;
+      if poll {
+         return arm64::member_avatar(ix, &voter, &found);
+      }
+      arm64::hookable_call(ix, found.avatar, avatar)?;
+   }
+   Ok(found)
 }
 
 fn first_word(ix: &Index<'_>, func: &Func<'_>, arg: Reg) -> Option<isize> {

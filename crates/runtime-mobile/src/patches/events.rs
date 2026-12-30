@@ -96,6 +96,9 @@ impl Patches {
       let mut changed = false;
       let mut frames = Vec::new();
       for item in &items {
+         if let DispatchEvent::View { node, event, .. } = &item.event {
+            self.reply_starts(*node, *event);
+         }
          let raw = frame[item.offset..item.offset + item.len].to_vec();
          if let Some(at) = self.resent.iter().position(|sent| *sent == raw) {
             self.resent.swap_remove(at);
@@ -289,11 +292,12 @@ impl Patches {
    fn pressed(&self, node: i32, handler: Handler, frames: &mut Vec<Vec<u8>>) {
       match handler {
          Handler::Press {
+            piece,
             contribution,
             place,
             dismiss,
          } => {
-            queue(Job::Press(contribution, place));
+            queue(Job::Press(contribution, place, piece));
             let slot = self.slots.iter().find(|slot| slot.all.contains(&node));
             if dismiss && let Some(sheet) = slot.and_then(|slot| self.mirror.sheet_of(slot.parent))
             {

@@ -15,6 +15,7 @@ use phoenix_runtime::{
    MenuTarget,
    PageEvent,
    js::Engine,
+   markup,
    store,
 };
 use phoenix_ui_mobile::{
@@ -68,6 +69,7 @@ use crate::{
       pages::PageSection,
       patches,
       profile,
+      quiet_replies,
       targets::Target,
       tree,
       wasm,
@@ -78,9 +80,11 @@ use crate::{
 pub enum Job {
    Refresh(Target),
    ConfirmDelete(i32, Place),
+   /// Turns off the ping of the reply whose switch this is.
+   QuietReply(i32),
    Evaluate(ContributionId, Place),
    Evaluated(ContributionId, Place, Outcome),
-   Press(ContributionId, Place),
+   Press(ContributionId, Place, Option<u32>),
    Suggest,
    /// Fits the message box to what is typed in it.
    ArrangeComposer,
@@ -93,11 +97,12 @@ pub enum Job {
       text:  String,
       frame: Vec<u8>,
    },
-   /// Appends `text` to the open message box and sends whether one was open.
-   InsertComposer {
-      text:   String,
-      answer: mpsc::SyncSender<bool>,
-   },
+   /// The requested channel, text to append, and where to report success.
+   InsertComposer(
+      Option<phoenix_runtime::ComposerTarget>,
+      String,
+      mpsc::SyncSender<bool>,
+   ),
    /// Open a plugin's profile tab on `pager`.
    Select {
       pager:        i32,
@@ -177,6 +182,7 @@ pub enum Job {
    },
    /// Reconcile `hidden: true` across live nodes matching `self.hidden`.
    RefreshHidden,
+   ReleaseSelection(Vec<Value>),
    /// A press on custom emoji `id` in the picker, held for the `onEmojiPick`
    /// handlers.
    Emoji {
@@ -303,6 +309,7 @@ pub fn run(job: Job) -> Vec<Op> {
    match job {
       Job::Refresh(target) => patches().refreshed(target),
       Job::ConfirmDelete(id, on) => delete_confirm::answer(id, on),
+      Job::QuietReply(switch) => quiet_replies::press(switch),
       Job::Select {
          pager,
          contribution,
@@ -313,11 +320,7 @@ pub fn run(job: Job) -> Vec<Op> {
          contribution,
          height,
       } => patches().page_height(pager, contribution, height),
-      Job::Send {
-         contribution,
-         place,
-         index,
-      } => profile::send(contribution, &place, index),
+      Job::Send { contribution, place, index } => profile::send(contribution, &place, index),
       Job::Menu {
          title,
          body,
@@ -343,6 +346,10 @@ pub fn run(job: Job) -> Vec<Op> {
       Job::ClosePage(id) => pages::close(id),
       Job::PagePress { page, index } => callback(|engine| page_press(engine, page, index)),
       Job::RefreshHidden => patches().refresh_hidden(),
+      Job::ReleaseSelection(handles) => {
+         crate::picker::release(handles);
+         Vec::new()
+      },
       Job::Block {
          contribution,
          place,
@@ -354,12 +361,12 @@ pub fn run(job: Job) -> Vec<Op> {
       Job::Evaluated(contribution, place, outcome) => {
          patches().evaluated(contribution, place, outcome)
       },
-      Job::Press(contribution, place) => press(contribution, &place),
+      Job::Press(contribution, place, piece) => press(contribution, &place, piece),
       Job::Suggest => patches().suggested(),
       Job::ArrangeComposer => patches().arrange_composer(),
       Job::Pick { input, name } => patches().pick(input, &name),
       Job::Submit { input, text, frame } => commands::submit(input, &text, &frame),
-      Job::InsertComposer { text, answer } => commands::insert_composer(&text, &answer),
+      Job::InsertComposer(to, text, answer) => commands::insert_composer(to, &text, &answer),
       Job::Emoji { input, id, frame } => emoji::pick(input, &id, &frame),
       Job::Sticker { id, frame } => emoji::pick_sticker_press(&id, &frame),
       Job::RefreshPropPatches => patches().refresh_list_patches(),
@@ -416,9 +423,9 @@ fn callback(call: impl FnOnce(&Engine)) -> Vec<Op> {
 }
 
 /// Runs `contribution`'s press in the engine that owns it.
-fn press(contribution: ContributionId, place: &Place) -> Vec<Op> {
+fn press(contribution: ContributionId, place: &Place, piece: Option<u32>) -> Vec<Op> {
    let context = press_context(place);
-   if wasm::press(contribution, subject(place, &context)) {
+   if wasm::press(contribution, piece, subject(place, &context)) {
       return Vec::new();
    }
    callback(|engine| {
@@ -582,21 +589,36 @@ struct Author {
    id: Snowflake,
 }
 
-/// Whether cached `message` has no text and follows `previous` by the same
-/// author, which is when Phoenix's row for it shows no message id. A row count
-/// that disagrees with the cache then finds no message instead of a wrong one.
+/// Whether cached `message` is drawn without text and follows `previous` by the
+/// same author, which is when Phoenix's row for it shows no message id. A row
+/// count that disagrees with the cache then finds no message instead of a wrong
+/// one.
 fn grouped_without_text(message: &str, previous: &str) -> bool {
    #[derive(Deserialize)]
    struct Message {
       author:  Author,
       #[serde(default)]
       content: String,
+      #[serde(default)]
+      embeds:  Vec<Embed>,
+   }
+   #[derive(Deserialize)]
+   struct Embed {
+      r#type: Option<String>,
    }
    let parse = |json| serde_json::from_str::<Message>(json).ok();
    let (Some(message), Some(previous)) = (parse(message), parse(previous)) else {
       return false;
    };
-   message.content.is_empty() && String::from(message.author.id) == String::from(previous.author.id)
+   // Phoenix draws a picture or GIF in place of the link it is a preview of.
+   let drawn_as_picture = || {
+      matches!(
+         message.embeds.as_slice(),
+         [Embed { r#type: Some(kind) }] if matches!(kind.as_str(), "image" | "gifv")
+      ) && markup::is_link(&message.content)
+   };
+   (message.content.is_empty() || drawn_as_picture())
+      && String::from(message.author.id) == String::from(previous.author.id)
 }
 
 /// Whom a DM channel is with.
@@ -707,6 +729,11 @@ pub fn open_guild() -> Option<String> {
 /// `ctx` for a press: the open channel, and the message when there is one.
 /// It reads Phoenix's cache, so it runs on the worker.
 pub fn press_context(place: &Place) -> UiContext {
+   #[derive(serde::Deserialize)]
+   struct Fetched {
+      channel_id: String,
+   }
+
    let database =
       phoenix_runtime::state().and_then(|state| store::database(&state.files_dir()).ok());
    let rows = |sql: &str, args: &[String]| {
@@ -722,7 +749,18 @@ pub fn press_context(place: &Place) -> UiContext {
       let text = |column| found.as_ref()?.first(column)?.text();
       let channel =
          text("k").and_then(|key| Some(key.split(':').next()?.trim_start_matches('0').to_owned()));
-      (channel, text("v").map(str::to_owned))
+      let stored = (channel, text("v").map(str::to_owned));
+      if stored.1.is_some() {
+         return stored;
+      }
+      // One the user scrolled up to, which the cache does not store.
+      let Some(fetched) = id.parse().ok().and_then(crate::history::message) else {
+         return stored;
+      };
+      let channel = serde_json::from_str::<Fetched>(&fetched)
+         .ok()
+         .map(|message| message.channel_id);
+      (channel, Some(fetched.to_string()))
    };
 
    // The list keeps no id on some rows; keys sort like ids, all padded to 20.
@@ -804,5 +842,55 @@ impl Patches {
          .filter_map(|id| message_id(self.mirror.accessibility_id(*id)?))
          .max_by_key(|id| (id.len(), *id))
          .map(str::to_owned)
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use serde_json::json;
+
+   use super::grouped_without_text;
+
+   const LINK: &str = "https://example.com/a.png";
+
+   fn message(content: &str, embeds: &[&str]) -> String {
+      let embeds = embeds
+         .iter()
+         .map(|kind| json!({ "type": kind }))
+         .collect::<Vec<_>>();
+      json!({ "author": { "id": "7" }, "content": content, "embeds": embeds }).to_string()
+   }
+
+   fn grouped(content: &str, embeds: &[&str]) -> bool {
+      grouped_without_text(&message(content, embeds), &message("hola", &[]))
+   }
+
+   #[test]
+   fn a_link_drawn_as_its_picture_leaves_the_row_without_text() {
+      assert!(grouped("", &[]));
+      for link in [
+         LINK.to_owned(),
+         format!("[a.png]({LINK})"),
+         format!("[\u{2065}]({LINK})"),
+      ] {
+         assert!(grouped(&link, &["image"]), "{link}");
+         assert!(grouped(&link, &["gifv"]), "{link}");
+         assert!(!grouped(&link, &[]), "{link} has no preview yet");
+         assert!(!grouped(&link, &["video"]), "a player keeps {link} over it");
+         assert!(!grouped(&link, &["image", "image"]), "{link}");
+      }
+   }
+
+   #[test]
+   fn text_beside_a_link_stays_on_the_row() {
+      assert!(!grouped("hola", &["image"]));
+      assert!(!grouped(&format!("hola {LINK}"), &["image"]));
+   }
+
+   #[test]
+   fn a_message_after_another_author_has_a_header() {
+      let other = json!({ "author": { "id": "8" }, "content": "hola" }).to_string();
+      assert!(!grouped_without_text(&message("", &[]), &other));
+      assert!(!grouped_without_text(&message(LINK, &["image"]), &other));
    }
 }

@@ -305,7 +305,9 @@ scenario!(asks_again_when_the_account_switches_before_the_answer, |app| {
    drop(app.command("quests", ""));
 
    assert_eq!(app.requests(), [quests_request(), quests_request()]);
-   assert_eq!(app.asked_as(), [app.me(), 42]);
+   let asked = app.raw_requests();
+   let asked = asked.iter().map(|request| request.user);
+   assert_eq!(asked.collect::<Vec<_>>(), [Some(app.me()), Some(42)]);
    assert_eq!(app.page().texts(), ACTIVE_VIEW);
 });
 

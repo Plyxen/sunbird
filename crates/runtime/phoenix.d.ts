@@ -968,6 +968,29 @@ declare namespace Phoenix {
     keys(): string[];
   }
 
+  /// Small values in the system's own encrypted store: the Keystore on Android, the keychain on
+  /// iOS and macOS, Credential Manager on Windows, and on Linux the keyring, through
+  /// `secret-tool` from libsecret. Unlike `storage`, a plain file, this keeps them out of settings
+  /// backups, synced or shared files and other plugins' reach. It does not keep them from code
+  /// already running as the user or inside Discord, which can ask the store itself.
+  ///
+  /// Uninstalling a plugin leaves its secrets, as it leaves its `storage`, for the next plugin of
+  /// that name and format: `delete` one once it is no longer needed.
+  /// Calls made at startup run only after the plugin starts and its installation succeeds.
+  /// On unload, queued calls are dropped. A call already at the store can finish, and later
+  /// calls for the same secret in this process wait for it.
+  ///
+  /// `name` is up to 64 letters, digits, `-` and `_`. A call waits while the system asks the user
+  /// to unlock the store. It rejects when they don't, or when there is no store, such as on Linux
+  /// without a keyring or `secret-tool`, so a first `get` tells whether secrets work.
+  interface Secrets {
+    /// The value kept as `name`, or null.
+    get(name: string): Promise<string | null>;
+    /// Keeps 1 to 1024 bytes of text without NUL, in place of what was kept as `name`.
+    set(name: string, value: string): Promise<void>;
+    delete(name: string): Promise<void>;
+  }
+
   interface SpecBase {
     title: string;
     description?: string;
@@ -1071,9 +1094,8 @@ declare namespace Phoenix {
     /// while a gateway hook runs, and throws elsewhere. Returns whether the handler accepted it.
     dispatch<P>(sig: Sig<P>, payload: Partial<P>): boolean;
     /// Like `dispatch`, for use outside a gateway hook. The payload reaches the client's handler
-    /// once for each signed-in account. Desktop hands it to the open gateways right away; on
-    /// mobile, before a gateway is open, or where Desktop can't inject frames, it runs just before
-    /// the next gateway event the client handles.
+    /// once for each signed-in account, right away. Before a gateway is open, or where Sunbird
+    /// can't inject frames, it runs just before the next gateway event the client handles.
     enqueue<P>(sig: Sig<P>, payload: Partial<P>): void;
     /// Present with `messages`.
     readonly messages: Messages;
@@ -1088,6 +1110,8 @@ declare namespace Phoenix {
     readonly commands: Commands;
     readonly log: Log;
     readonly storage: Storage;
+    /// Small values in the system's own secret store.
+    readonly secrets: Secrets;
     readonly settings: Settings;
     /// Read-only SQL over Phoenix's own cache (`files/store/<account>/cache.sqlite`), at most
     /// 10000 rows. Arguments bind to `?` as text. Present with `gateway`.
@@ -1116,6 +1140,9 @@ declare namespace Phoenix {
     readonly bridge: Bridge;
     /// New files on the user's disk. Present with `files`.
     readonly files?: Files;
+    /// Asks before opening the phone's document picker. Only with `file-picker`.
+    /// Returns null on cancel. Rejects on desktop or for files over 16 MiB or of unknown size.
+    pickFile?(): Promise<CommandFile | null>;
     /// The plugin's own native library. Present with `native` once the user accepted it.
     readonly native?: Native;
     /// `.theme.css` and `.theme.json` themes, on Desktop Phoenix and on phones.
@@ -1249,15 +1276,16 @@ declare namespace Phoenix {
   /// - `discord-read` and `discord-write` the GET half and the changing half of `discord`.
   /// - `http` `fetch` to any host, and images and links Discord draws from any host.
   /// - `files` `phoenix.files`, which writes new files where the user says.
+  /// - `file-picker` `phoenix.pickFile`, which reads a document the user chooses on a phone.
   /// - `messages` `phoenix.messages`, which reads and rewrites message and composer text.
   /// - `gateway-send` `gateway.onSend`, which changes or drops the frames the client sends.
   /// - `global-shortcuts` `ui.addGlobalShortcut` and `ui.recordShortcut`, keys pressed in any app.
-  /// - `hooks` `bridge` and the raw view tree, plus everything above except `files` and
-  ///   `global-shortcuts`.
+  /// - `hooks` `bridge` and the raw view tree, plus everything above except `files`, `file-picker`
+  ///   and `global-shortcuts`.
   /// - `native` `phoenix.native`, which loads the plugin's own native library. Not implied by
   ///   `hooks`: the user accepts it in a warning dialog first, and until then `native` is missing.
   type Permission = "gateway" | "discord" | "discord-read" | "discord-write" | "http" | "files" | "messages"
-    | "gateway-send" | "global-shortcuts" | "hooks" | "native";
+    | "file-picker" | "gateway-send" | "global-shortcuts" | "hooks" | "native";
 
   type Platform = "android" | "ios" | "windows" | "linux" | "macos";
   type PluginPlatform = "mobile" | "desktop" | Platform
@@ -1287,7 +1315,9 @@ declare namespace Phoenix {
   interface Bridge {
     /// Invokes a native Phoenix host module method by its `hh.jb` numeric IDs (see
     /// `docs/phoenix-356207.md`). Keys in `args` may be numeric `hh.jb` field IDs as strings
-    /// (e.g. `"421"`) or known Phoenix prop names.
+    /// (e.g. `"421"`) or known Phoenix prop names. Before the host connects, returns false.
+    /// Once connected, plugin calls throw if host names are unavailable. They return false for
+    /// MediaPicker or when its ID is unknown. Use `phoenix.pickFile()` to request a document.
     invoke(
       moduleId: number,
       methodId: number,
@@ -1423,8 +1453,8 @@ declare namespace Phoenix {
     [key: string]: unknown;
   }
 
-  /// Messages shown only on this device. Nothing reaches Discord, and they land just before the
-  /// next gateway event Phoenix handles.
+  /// Messages shown only on this device. Nothing reaches Discord. They show right away, or before
+  /// the next gateway event, as `gateway.enqueue` says.
   interface Messages {
     /// Returns the new message's id.
     addLocal(channelId: string, content: string, options?: LocalOptions): string;
@@ -1477,6 +1507,8 @@ declare namespace Phoenix {
       | "roles"
       | "close-dm"
       | "leave-group"
+      | "reply"
+      | "forward"
       | "copy-text"
       | "copy-link"
       | "delete";
@@ -1504,6 +1536,16 @@ declare namespace Phoenix {
     readonly id: number;
     /// Phoenix `ViewKind` when Remote Debug Shell is enabled, else `null`.
     readonly kind: string | null;
+    /// The URI an `image` node was last given in Discord's UI batches, like a
+    /// `picked://` media handle, or `null`. Custom badge icon markers
+    /// (`/badge-icons/phx_u_...`) are reported as their decoded target URI.
+    /// Values written by `phoenix.ui.update`, `patchProps` or `holdProps` are
+    /// not reflected.
+    readonly uri: string | null;
+    /// The text a `text` node was last given in Discord's UI batches, or `null`.
+    /// Values written by `phoenix.ui.update`, `patchProps` or `holdProps` are not
+    /// reflected.
+    readonly text: string | null;
     readonly accessibilityId: string | null;
     readonly parent: number | null;
     readonly children: number[];
@@ -1912,13 +1954,24 @@ declare namespace Phoenix {
   /// turned off.
   interface Ui {
     /// In the chat header, left of search. On Desktop Phoenix, in the channel toolbar after the
-    /// member list button (where Discord shows one), with `label` as its tooltip and `icon` mapped
-    /// to Mana's icon of that name (`res://ic_mana_panel_open` is `PanelOpen`); `tint` is ignored.
+    /// member list button (where Discord shows one) or, on Windows x64, after a DM's last button,
+    /// with `label` as its tooltip and `icon` mapped to Mana's icon of that name
+    /// (`res://ic_mana_panel_open` is `PanelOpen`); `tint` is ignored.
     addHeaderButton(options: ButtonOptions): ButtonRemover;
     /// In the message box, left of the emoji button. On Desktop Phoenix too when `icon` is SVG
     /// source, drawn in the bar's icon color, or in `tint` while it is set; a `res://` icon shows
     /// `label` instead.
     addComposerButton(options: ButtonOptions): ButtonRemover;
+    /// Windows x64 with the composer and shortcut hooks. Only a physical left
+    /// press asks Discord to open the picker, using its default shortcut.
+    /// A right press only calls onPress. Plugins never receive the chosen file.
+    addComposerPickerButton?(options: {
+      label: string;
+      icon: Icon;
+      tint?: number;
+      picker: "upload" | "emoji" | "gif";
+      onPress(ctx: UiContext, button: "left" | "right"): void;
+    }): ButtonRemover;
     /// In the account row at the foot of the channel list, left of Mute, drawn like its buttons:
     /// `icon` as SVG source in the row's icon color, or in `tint` while it is set, with `label` as
     /// its tooltip. A `res://` icon shows `label` instead. Only Desktop Phoenix draws it;
@@ -1973,6 +2026,18 @@ declare namespace Phoenix {
     /// from before it, and a no-op where the server list could not be hooked. `update` changes the
     /// label (only `label` is read).
     addServerListButton?(options: { label: string; onPress(): void }): ButtonRemover;
+    /// Draws the `http` or `https` picture at `url` in place of a server folder's grid of server
+    /// icons while the folder is collapsed, until the returned function is called. `folderId` is
+    /// the folder's id from the user's `guild_folders` settings. The latest picture set for a
+    /// folder shows, and until it loads the folder keeps what it drew last. Throws when the plugin
+    /// may not load pictures from the URL's host. Desktop only, absent on runtimes from before it,
+    /// and a no-op where the folder grid could not be hooked.
+    setFolderIcon?(folderId: string, url: string): Remover;
+    /// Shows a collapsed server folder with no picture as the folder glyph an open one shows, in
+    /// the folder's colour, in place of its servers' icons, until the returned function runs. A
+    /// folder with a picture from `setFolderIcon` keeps it. Desktop only, absent on runtimes from
+    /// before it, and a no-op where the folder tile could not be hooked.
+    plainFolderIcons?(): Remover;
     /// A row in the message long-press menu, above Delete. The menu closes on press.
     addMessageAction(options: {
       label: string;
@@ -2399,6 +2464,9 @@ declare namespace Phoenix {
     /// when one is there already. Throws while another Save As is open. Desktop only, rejects
     /// elsewhere.
     saveAs(suggested: string, data: string | Uint8Array): Promise<string | null>;
+    /// On Android 10+, asks before saving up to 16 MiB in Downloads. Rejects elsewhere.
+    /// Returns null on cancel, the saved name on success, or "" if saved but the name is unknown.
+    saveToDownloads(suggested: string, data: Uint8Array): Promise<string | null>;
   }
 
   interface FetchInit {

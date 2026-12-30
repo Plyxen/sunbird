@@ -88,7 +88,8 @@ impl Place {
                redraw::invalidate_or_fallback(&[Target::Members, Target::Dms, Target::Profiles]);
             } else {
                let _ = redraw::invalidate(&[Target::Dms, Target::Profiles]);
-               crate::accessories::invalidate_discord_windows();
+               // Rows built from nodes are kept until Discord changes them.
+               crate::accessories::rebuild_rows();
             }
             #[cfg(not(any(x86_desktop, target_os = "macos")))]
             crate::accessories::invalidate_discord_windows();
@@ -127,7 +128,8 @@ impl Place {
          | Decoration::MessageToolbar
          | Decoration::MessageMedia
          | Decoration::ProfileSection
-         | Decoration::ComposerCount => None,
+         | Decoration::ComposerCount
+         | Decoration::MessageReactions => None,
       }
    }
 
@@ -184,13 +186,20 @@ impl Decorations {
       if self.active() {
          self.ensure_worker();
       }
-      if let Ok(mut map) = self.cache.write() {
-         match id {
-            Some(id) => map.remove(id),
-            None => map.clear(),
-         }
+      let asked = self.cache.write().is_ok_and(|mut map| {
+         let Some(id) = id else {
+            map.clear();
+            return true;
+         };
+         // A row on screen has asked for its decorations, so without an entry
+         // there is none to draw again.
+         let asked = map.contains_key(id);
+         map.remove(id);
+         asked
+      });
+      if asked {
+         self.place.redraw();
       }
-      self.place.redraw();
    }
 
    pub fn set_active_count(&'static self, count: usize) {
@@ -538,6 +547,17 @@ pub unsafe fn entry_arg(regs: &member_hook::Regs, slot: usize) -> u64 {
       // original stack, which holds the caller's argument.
       unsafe { entry.wrapping_add(offset).cast::<u64>().read_unaligned() }
    })
+}
+
+/// Integer argument `slot` of the call an observer sees, out of the eight in
+/// registers.
+///
+/// # Safety
+///
+/// `regs` are the observer's own, and the observed function takes `slot`.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub unsafe fn entry_arg(regs: &member_hook::Regs, slot: usize) -> u64 {
+   regs.x.get(slot).copied().unwrap_or(0)
 }
 
 /// The callee of the call at `site`, before it is hooked: `call rel32`, or

@@ -34,6 +34,8 @@ struct Channel {
    muted:      bool,
    mentions:   u32,
    kind:       u8,
+   /// The channel a post or thread is in.
+   parent:     Option<u64>,
    recipients: Vec<u64>,
    /// The newest message's id.
    last:       Option<u64>,
@@ -96,8 +98,11 @@ pub struct Discord {
    users:     Vec<u64>,
    /// The display names of the users who set one.
    shown_as:  Vec<(u64, String)>,
-   /// The channel on screen.
+   /// The default channel and any other message box shown beside it.
    open:      Option<u64>,
+   beside:    Option<u64>,
+   /// Simulate losing the visible box while the last selected channel stays cached.
+   pub miss_composer_check: bool,
    /// The other devices the account is signed in on.
    devices:   Vec<Device>,
    /// The URLs of the account's favorite GIFs, in the picker's order.
@@ -110,6 +115,8 @@ pub struct Discord {
    language:  String,
    /// Messages Phoenix has flushed to SQLite, independent of gateway delivery.
    pub(crate) cached: BTreeMap<String, Vec<u8>>,
+   /// A message to save just after the next snapshot for a message query.
+   pub(crate) late_message: Option<(String, Vec<u8>)>,
    last_said: u64,
    go_live:   GoLive,
 
@@ -213,12 +220,30 @@ fn field(number: u8, bytes: &[u8]) -> Vec<u8> {
 }
 
 impl Discord {
-   pub const fn open_channel(&mut self, channel: u64) {
+   pub const fn open_channel(&mut self, channel: u64, beside: Option<u64>) {
       self.open = Some(channel);
+      self.beside = beside;
+   }
+
+   pub fn shows_composer(&self, channel: u64, desktop: bool) -> bool {
+      self.open == Some(channel) || (desktop && self.beside == Some(channel))
    }
 
    pub const fn open(&self) -> Option<u64> {
       self.open
+   }
+
+   /// The server the open channel is in, none for a DM.
+   pub fn open_server(&self) -> Option<u64> {
+      self.channel_server(self.open?)
+   }
+
+   fn channel_server(&self, channel: u64) -> Option<u64> {
+      self
+         .servers
+         .iter()
+         .find(|(_, server)| server.channels.contains(&channel))
+         .map(|(id, _)| *id)
    }
 
    /// Makes `user` a friend who is online.
@@ -461,11 +486,7 @@ impl Discord {
          }
       }
       for (id, channel) in &self.channels {
-         let server = self
-            .servers
-            .iter()
-            .find(|(_, server)| server.channels.contains(id))
-            .map(|(server, _)| *server);
+         let server = self.channel_server(*id);
          // A DM's key was not read off a real cache: server 0 is a guess.
          let key = cache::key_in(server.unwrap_or(0), *id);
          let listed = if channel.cached == Cached::Stale {
@@ -486,6 +507,7 @@ impl Discord {
             position:        0,
             last_message_id: listed.map(|last| last.to_string()),
             recipient_ids:   channel.recipients.iter().map(u64::to_string).collect(),
+            parent_id:       channel.parent.map(|parent| parent.to_string()),
          })?);
          if let Some(last) = channel.last.filter(|_| channel.cached != Cached::Unopened) {
             let acked = if channel.unread { last - 1 } else { last };
@@ -616,6 +638,20 @@ impl Discord {
          ..Channel::default()
       }));
       id
+   }
+
+   /// A post in a new forum of `server`.
+   pub fn add_forum_post(&mut self, server: u64) -> u64 {
+      let forum = self.add_channel(Some(server));
+      if let Some(channel) = self.channel_mut(forum) {
+         channel.kind = 15;
+      }
+      let post = self.add_channel(Some(server));
+      if let Some(channel) = self.channel_mut(post) {
+         channel.kind = 11;
+         channel.parent = Some(forum);
+      }
+      post
    }
 
    /// A group DM containing `users`.

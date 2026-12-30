@@ -27,6 +27,7 @@ use std::{
       PoisonError,
       RwLock,
       atomic::{
+         AtomicBool,
          AtomicU64,
          AtomicUsize,
          Ordering,
@@ -274,8 +275,10 @@ pub fn supports(target: MenuTarget) -> bool {
       MenuTarget::Status => STATUS_ORIG.get().is_some(),
       #[cfg(x86_desktop)]
       MenuTarget::MessageToolbar => crate::message_toolbar::ready(),
+      #[cfg(x86_desktop)]
+      MenuTarget::EditBox => crate::edit_box::ready(),
       #[cfg(not(x86_desktop))]
-      MenuTarget::MessageToolbar => false,
+      MenuTarget::MessageToolbar | MenuTarget::EditBox => false,
    }
 }
 
@@ -321,7 +324,7 @@ impl Target {
 }
 
 /// One slot per [`MenuTarget`].
-const KINDS: usize = 7;
+const KINDS: usize = 8;
 
 const fn slot(kind: MenuTarget) -> usize {
    match kind {
@@ -332,6 +335,7 @@ const fn slot(kind: MenuTarget) -> usize {
       MenuTarget::MessageToolbar => 4,
       MenuTarget::Folder => 5,
       MenuTarget::Status => 6,
+      MenuTarget::EditBox => 7,
    }
 }
 
@@ -342,6 +346,9 @@ pub struct ActionMeta {
    pub id:          u64,
    pub label:       String,
    pub icon:        Option<String>,
+   /// Registered SVG path for edit buttons.
+   #[cfg(x86_desktop)]
+   pub asset:       Option<&'static str>,
    pub danger:      bool,
    pub priority:    i32,
    pub has_visible: bool,
@@ -364,6 +371,11 @@ pub enum Owner {
 }
 
 static ACTIVE_COUNT: [AtomicUsize; KINDS] = [const { AtomicUsize::new(0) }; KINDS];
+static TOOLBAR_SECONDARY: AtomicBool = AtomicBool::new(false);
+
+pub fn toolbar_secondary() -> bool {
+   TOOLBAR_SECONDARY.load(Ordering::Acquire)
+}
 
 /// How many rows a menu of this kind would draw.
 pub fn active(kind: MenuTarget) -> usize {
@@ -473,6 +485,12 @@ pub fn wasm_added(action: &WasmAction) {
             Some(IconSpec::Mana(name)) => Some(name.clone()),
             Some(IconSpec::Svg(_) | IconSpec::Url(_)) | None => None,
          },
+         #[cfg(x86_desktop)]
+         asset: if action.target == MenuTarget::EditBox && parent.is_none() {
+            choice.icon.as_ref().and_then(crate::icons::path)
+         } else {
+            None
+         },
          danger: choice.danger,
          priority: action.priority,
          has_visible: action.conditional && parent.is_none(),
@@ -519,6 +537,8 @@ pub fn tab_added(tab: &WasmTab) {
       id:          NEXT.fetch_add(1, Ordering::Relaxed),
       label:       tab.title.clone(),
       icon:        None,
+      #[cfg(x86_desktop)]
+      asset:       None,
       danger:      false,
       priority:    tab.priority,
       has_visible: false,
@@ -571,8 +591,10 @@ fn merge() {
       .collect::<Vec<_>>();
    items.sort_by_key(|item| (item.priority, item.id));
    let mut counts = [0_usize; KINDS];
+   let mut secondary = false;
    for item in &items {
       counts[slot(item.kind)] += 1;
+      secondary |= item.kind == MenuTarget::MessageToolbar && item.parent.is_some();
    }
    let len = items.len();
    if let Ok(mut guard) = ACTIONS.write() {
@@ -580,6 +602,9 @@ fn merge() {
    }
    for (count, held) in counts.into_iter().zip(&ACTIVE_COUNT) {
       held.store(count, Ordering::Release);
+   }
+   if TOOLBAR_SECONDARY.swap(secondary, Ordering::AcqRel) != secondary {
+      crate::mana_theme::request_apply();
    }
    // A row that just came or went is answered for again rather than from the
    // list it was registered with.
@@ -603,9 +628,12 @@ fn ensure_worker() -> &'static mpsc::Sender<PendingClick> {
          .name("sunbird-msg-act".to_owned())
          .spawn(move || {
             while let Ok(click) = rx.recv() {
-               let owner = ACTIONS.read().ok().and_then(|actions| {
-                  Some(actions.iter().find(|meta| meta.id == click.action)?.owner)
-               });
+               let Some((owner, kind)) = ACTIONS.read().ok().and_then(|actions| {
+                  let meta = actions.iter().find(|meta| meta.id == click.action)?;
+                  Some((meta.owner, meta.kind))
+               }) else {
+                  continue;
+               };
                let message = match click.target {
                   Target::Message { id, channel } => Some((id, channel)),
                   Target::User(_)
@@ -615,14 +643,14 @@ fn ensure_worker() -> &'static mpsc::Sender<PendingClick> {
                   | Target::Status(_) => None,
                };
                match (owner, message) {
-                  (Some(Owner::Wasm { action, child }), Some((id, channel))) => {
+                  (Owner::Wasm { action, child }, Some((id, channel))) => {
                      phoenix_runtime::wasm_action_press(
                         action,
                         child,
-                        &message_json(id, channel),
+                        &message_json(kind, id, channel),
                      );
                   },
-                  (Some(Owner::Wasm { action, child }), None) => {
+                  (Owner::Wasm { action, child }, None) => {
                      phoenix_runtime::wasm_menu_press(
                         action,
                         child,
@@ -630,18 +658,18 @@ fn ensure_worker() -> &'static mpsc::Sender<PendingClick> {
                         click.target.id(),
                      );
                   },
-                  (Some(Owner::Tab(tab)), Some((id, channel))) => {
-                     match author_of(&message_json(id, channel)) {
+                  (Owner::Tab(tab), Some((id, channel))) => {
+                     match author_of(&message_json(kind, id, channel)) {
                         Some(user) => phoenix_runtime::wasm_tab_opened(tab, user),
                         None => phoenix_ui_desktop::toast("This message has no author to show"),
                      }
                   },
-                  (Some(Owner::Js), Some((id, channel))) => {
+                  (Owner::Js, Some((id, channel))) => {
                      if let Some(engine) = phoenix_runtime::engine() {
                         crate::js::ui::invoke_message_action(&engine, click.action, id, channel);
                      }
                   },
-                  (Some(Owner::Js), None) => {
+                  (Owner::Js, None) => {
                      if let Some(engine) = phoenix_runtime::engine() {
                         crate::js::ui::invoke_menu_action(
                            &engine,
@@ -653,7 +681,7 @@ fn ensure_worker() -> &'static mpsc::Sender<PendingClick> {
                   },
                   // A profile tab's row is registered for the message menu
                   // alone, so its press arrives with a message or not at all.
-                  (Some(Owner::Tab(_)), None) | (None, _) => {},
+                  (Owner::Tab(_), None) => {},
                }
                // A press can change the state a row's label and visibility read
                // from, so drop cached answers for this target immediately.
@@ -747,11 +775,75 @@ pub fn press(token: u64) {
 /// A plugin's button in the toolbar over a message.
 #[cfg(x86_desktop)]
 pub struct ToolbarButton {
+   pub action:    u64,
+   pub label:     String,
+   pub icon:      u16,
+   /// What [`press`] takes.
+   pub token:     u64,
+   pub secondary: Option<u64>,
+}
+
+#[cfg(x86_desktop)]
+fn toolbar_target(message: u64) -> Target {
+   Target::Message {
+      id:      message,
+      channel: crate::rows::channel(message).unwrap_or_default(),
+   }
+}
+
+/// Both clicks belong to the same rendered message, even when another
+/// toolbar is built before the user presses the button.
+#[cfg(x86_desktop)]
+fn secondary_click(parent: u64, target: Target, actions: &[ActionMeta]) -> Option<PendingClick> {
+   let item = actions.iter().find(|item| {
+      item.kind == MenuTarget::MessageToolbar
+         && item.parent == Some(parent)
+         && matches!(item.owner, Owner::Wasm { child: Some(0), .. })
+   })?;
+   Some(PendingClick { action: item.id, target })
+}
+
+#[cfg(x86_desktop)]
+pub struct EditButton {
    pub action: u64,
    pub label:  String,
-   pub icon:   u16,
+   pub icon:   Option<&'static str>,
    /// What [`press`] takes.
    pub token:  u64,
+}
+
+/// Actions for the message being edited, in priority order.
+#[cfg(x86_desktop)]
+pub fn edit_buttons(message: u64) -> Vec<EditButton> {
+   if active(MenuTarget::EditBox) == 0 {
+      return Vec::new();
+   }
+   let target = toolbar_target(message);
+   all_actions()
+      .into_iter()
+      .filter(|action| action.kind == MenuTarget::EditBox && action.parent.is_none())
+      .filter(|action| is_action_visible(action, target))
+      .map(|action| {
+         EditButton {
+            action: action.id,
+            icon:   action.asset,
+            token:  register_click(PendingClick {
+               action: action.id,
+               target,
+            }),
+            label:  action.label,
+         }
+      })
+      .collect()
+}
+
+/// Visibility callbacks can change registrations, so release the lock first.
+#[cfg(x86_desktop)]
+fn all_actions() -> Vec<ActionMeta> {
+   ACTIONS
+      .read()
+      .unwrap_or_else(PoisonError::into_inner)
+      .clone()
 }
 
 /// The buttons plugins show in the toolbar over `message`.
@@ -760,25 +852,19 @@ pub fn toolbar_buttons(message: u64) -> Vec<ToolbarButton> {
    if active(MenuTarget::MessageToolbar) == 0 {
       return Vec::new();
    }
-   // Cloned, since asking a plugin whether its button shows may change them.
-   let actions = ACTIONS
-      .read()
-      .unwrap_or_else(PoisonError::into_inner)
-      .clone();
-   let target = Target::Message {
-      id:      message,
-      channel: crate::rows::channel(message).unwrap_or_default(),
-   };
+   let actions = all_actions();
+   let target = toolbar_target(message);
    actions
       .iter()
       .filter(|action| action.kind == MenuTarget::MessageToolbar && action.parent.is_none())
       .filter(|action| is_action_visible(action, target))
       .filter_map(|action| {
          Some(ToolbarButton {
-            action: action.id,
-            label:  action.label.clone(),
-            icon:   map_icon(action.icon.as_deref()).or_else(|| map_icon(None))?,
-            token:  register_click(PendingClick {
+            action:    action.id,
+            secondary: secondary_click(action.id, target, &actions).map(register_click),
+            label:     action.label.clone(),
+            icon:      map_icon(action.icon.as_deref()).or_else(|| map_icon(None))?,
+            token:     register_click(PendingClick {
                action: action.id,
                target,
             }),
@@ -789,21 +875,27 @@ pub fn toolbar_buttons(message: u64) -> Vec<ToolbarButton> {
 
 /// Message `message_id` as the menu or Phoenix's cache has it, or only its
 /// ids when neither does.
-fn message_json(message_id: u64, channel_id: u64) -> String {
-   menu_message(message_id)
-      .or_else(|| crate::rows::json(message_id).map(|json| json.to_string()))
-      .unwrap_or_else(|| {
-         #[derive(serde::Serialize)]
-         struct Ids {
-            id:         String,
-            channel_id: String,
-         }
-         serde_json::to_string(&Ids {
-            id:         message_id.to_string(),
-            channel_id: channel_id.to_string(),
-         })
-         .unwrap_or_default()
+fn message_json(kind: MenuTarget, message_id: u64, channel_id: u64) -> String {
+   let menu = || menu_message(message_id);
+   let row = || crate::rows::json(message_id).map(|json| json.to_string());
+   // A previous context menu can still hold the pre-edit text.
+   let json = if matches!(kind, MenuTarget::MessageToolbar | MenuTarget::EditBox) {
+      row().or_else(menu)
+   } else {
+      menu().or_else(row)
+   };
+   json.unwrap_or_else(|| {
+      #[derive(serde::Serialize)]
+      struct Ids {
+         id:         String,
+         channel_id: String,
+      }
+      serde_json::to_string(&Ids {
+         id:         message_id.to_string(),
+         channel_id: channel_id.to_string(),
       })
+      .unwrap_or_default()
+   })
 }
 
 /// Mana's icon names in id order, from [`icon_names`].
@@ -1083,8 +1175,7 @@ unsafe extern "C" fn build_context_menu_detour(
 
    if !sret.is_null()
       && let Some(press) = double_click::take_press(message_id)
-      && std::panic::catch_unwind(|| press_item(syms, sret, &press.item, press.window, press.app))
-         .unwrap_or(false)
+      && std::panic::catch_unwind(|| press_item(syms, sret, &press)).unwrap_or(false)
    {
       double_click::pressed(message_id);
       return out;
@@ -1572,7 +1663,21 @@ unsafe fn remember_message(message: *const u8, id: u64) {
    }
 }
 
-/// The JSON of message `id`, when the last menu was opened on it.
+/// Lets go of message `id` as the last menu had it, and of whether rows and
+/// buttons show for it, once its row shows a newer one.
+pub fn forget_message(id: u64) {
+   ASKED
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .invalidate_target(id);
+   MENU_MESSAGE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .take_if(|(held, ..)| *held == id);
+}
+
+/// The JSON of message `id`, when the last menu was opened on it and it hasn't
+/// changed since.
 pub fn menu_message(id: u64) -> Option<String> {
    MENU_MESSAGE
       .lock()
@@ -1690,7 +1795,7 @@ fn is_action_visible(action: &ActionMeta, target: Target) -> bool {
    match (action.owner, target) {
       (Owner::Wasm { action: id, .. }, Target::Message { id: message, channel }) => {
          shown(action.id, target, || {
-            phoenix_runtime::wasm_action_asked(id, &message_json(message, channel))
+            phoenix_runtime::wasm_action_asked(id, &message_json(action.kind, message, channel))
          })
       },
       (Owner::Wasm { action: id, .. }, _) => {
@@ -2017,6 +2122,16 @@ const ROWS: &[(&str, &[Label])] = &[
       "LEAVE_GROUP_DM",
       0x9EC3_072C_A2B8_A0DB,
       "Leave Group",
+   )]),
+   ("reply", &[label(
+      "MESSAGE_ACTION_REPLY",
+      0x0150_BA13_1B2C_81E4,
+      "Reply",
+   )]),
+   ("forward", &[label(
+      "MESSAGE_ACTION_FORWARD",
+      0x56D1_E1E2_5C6D_7923,
+      "Forward",
    )]),
    ("copy-text", &[label(
       "COPY_TEXT",
@@ -2630,7 +2745,7 @@ mod arm64 {
       if let (Some((message, channel)), Some(syms)) = (ids, MENU_SYMS.get()) {
          if let Some(press) = crate::double_click::take_press(message)
             && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-               super::press_item(syms, &raw mut out, &press.item, press.window, press.app)
+               super::press_item(syms, &raw mut out, &press)
             }))
             .unwrap_or(false)
          {
@@ -2710,17 +2825,12 @@ fn item_label_offset(menu: &ItemMenu) -> Option<usize> {
    inline_at(&item.bytes()[..menu.size], PROBE)
 }
 
-/// Runs the click handler of the item with id `id` in the menu `vec`, with
-/// the click's window and app, and empties the menu so it never shows.
-/// Whether it pressed.
-fn press_item(
-   syms: &MenuSymbols,
-   vec: *mut RawMenuVec,
-   id: &str,
-   window: *mut c_void,
-   app: *mut c_void,
-) -> bool {
+/// Runs the requested item's click handler and empties the menu so it never shows.
+fn press_item(syms: &MenuSymbols, vec: *mut RawMenuVec, press: &double_click::Press) -> bool {
    type CallFn = unsafe extern "C" fn(*const u8, *const u8, *mut c_void, *mut c_void);
+
+   let id = &press.tap.item;
+   let window = press.window;
 
    let (Some(id_at), Ok(len)) = (syms.id_offset, u8::try_from(id.len())) else {
       return false;
@@ -2747,15 +2857,17 @@ fn press_item(
    }
    // The handler takes the app behind one more pointer than the builder gets
    // it, and no event. Passing the builder's app directly segfaults.
-   let mut app = app;
-   // SAFETY: an `Rc<dyn Fn>` Discord built, whose value follows the two counts
-   // at the vtable's alignment.
-   unsafe {
-      let align = (*vtbl).align.max(1);
-      let value = (rc + 16usize.div_ceil(align) * align) as *const u8;
-      let call = std::mem::transmute::<*const c_void, CallFn>((*vtbl).call);
-      call(value, ptr::null(), window, (&raw mut app).cast());
-   }
+   let mut app = press.app;
+   crate::delete_confirm::with_reply(press.tap.shift_reply, || {
+      // SAFETY: an `Rc<dyn Fn>` Discord built, whose value follows the two
+      // counts at the vtable's alignment.
+      unsafe {
+         let align = (*vtbl).align.max(1);
+         let value = (rc + 16usize.div_ceil(align) * align) as *const u8;
+         let call = std::mem::transmute::<*const c_void, CallFn>((*vtbl).call);
+         call(value, ptr::null(), window, (&raw mut app).cast());
+      }
+   });
    // Discord already draws the menu it is building, so a press alone left it
    // open for a moment. An empty menu draws nothing.
    // ponytail: leaks the items (their handlers and labels), a few hundred
@@ -2769,6 +2881,55 @@ fn press_item(
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[cfg(x86_desktop)]
+   #[test]
+   fn only_the_hovered_buttons_first_child_gets_the_right_click() {
+      let mut child = ActionMeta {
+         id:          77,
+         label:       "Copy raw message".into(),
+         icon:        None,
+         asset:       None,
+         danger:      false,
+         priority:    0,
+         has_visible: false,
+         parent:      Some(42),
+         place:       None,
+         owner:       Owner::Wasm {
+            action: 9,
+            child:  Some(0),
+         },
+         kind:        MenuTarget::MessageToolbar,
+      };
+      let target = toolbar_target(900);
+      let actions = std::slice::from_ref(&child);
+      let click = secondary_click(42, target, actions).unwrap();
+      assert_eq!((click.action, click.target), (77, target));
+      assert!(secondary_click(41, target, actions).is_none());
+      assert!(secondary_click(42, target, &[]).is_none());
+      child.kind = MenuTarget::EditBox;
+      assert!(secondary_click(42, target, std::slice::from_ref(&child)).is_none());
+      child.kind = MenuTarget::Message;
+      assert!(secondary_click(42, target, &[child]).is_none());
+   }
+
+   #[test]
+   fn the_rows_have_the_names_plugins_are_tested_with() {
+      let names = ROWS.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+      assert_eq!(names, phoenix_runtime::capabilities::DESKTOP_MENU_ROWS);
+   }
+
+   #[test]
+   fn every_row_is_looked_up_by_the_hash_of_its_key() {
+      for label in ROWS.iter().flat_map(|(_, labels)| *labels) {
+         assert_eq!(
+            label.hash,
+            crate::discord_text::xxh64(label.key.as_bytes()),
+            "{}",
+            label.key
+         );
+      }
+   }
 
    #[test]
    fn a_row_rebuilt_every_frame_keeps_its_click_token() {
@@ -2790,6 +2951,20 @@ mod tests {
       }
       assert_eq!(table.map.get(&token).copied(), Some(row));
       assert!(table.order.len() <= MAX_PENDING_CLICKS);
+   }
+
+   #[test]
+   fn a_message_changed_after_its_menu_is_read_from_its_row() {
+      let id = 1 << 41;
+      *MENU_MESSAGE.lock().unwrap() =
+         Some((id, std::time::Instant::now(), "at the menu".to_owned()));
+      crate::rows::note(id + 1, 1, Some("another".into()));
+      assert_eq!(message_json(MenuTarget::Message, id, 5), "at the menu");
+      let target = Target::Message { id, channel: 5 };
+      assert!(shown(7, target, || Some(true)));
+      crate::rows::note(id, 1, Some("since".into()));
+      assert_eq!(message_json(MenuTarget::Message, id, 5), "since");
+      assert!(!shown(7, target, || Some(false)));
    }
 
    #[test]
