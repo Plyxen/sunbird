@@ -278,6 +278,7 @@ use crate::os::{
    Os,
 };
 
+pub use js::ui::intercept_send_body;
 #[cfg(target_os = "linux")]
 pub use safe_mode::begin as begin_safe_mode;
 
@@ -1068,6 +1069,10 @@ impl Platform for Desktop {
 
    fn set_account_switch(&self, key: &str, on: bool) -> Result<(), DiscordError> {
       user_settings::set_switch(key, on)
+   }
+
+   fn set_account_text(&self, key: &str, text: &str) -> Result<(), DiscordError> {
+      user_settings::set_text(key, text)
    }
 
    #[cfg(any(x86_desktop, target_os = "macos"))]
@@ -2887,6 +2892,9 @@ fn install_update(
 }
 
 fn open_url(url: &str) -> Result<(), phoenix_ui_desktop::Error> {
+   if phoenix_runtime::permissions::app_url(url) {
+      return phoenix_ui_desktop::open_app(url);
+   }
    // The system handler may belong to a different client. Phoenix forwards
    // page links on its command line to its running window.
    if url == "discord://-/channels/@me" || cfg!(windows) && is_page_link(url) {

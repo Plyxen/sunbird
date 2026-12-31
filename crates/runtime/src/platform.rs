@@ -1095,6 +1095,8 @@ pub enum MenuTarget {
    Folder,
    /// The menu where you set your status, on yourself.
    Status,
+   /// The menu of the message box's `+` button, on the open channel.
+   Attach,
 }
 
 /// Which side of one of Discord's own menu rows a plugin's row goes.
@@ -1373,6 +1375,11 @@ pub trait Platform: Sync {
    /// `status.show_current_game`, on or off through Discord's own user
    /// settings update. Desktop only.
    fn set_account_switch(&self, _key: &str, _on: bool) -> Result<(), DiscordError> {
+      Err(DiscordError::NotOnThisPlatform)
+   }
+
+   /// Sets the account's text setting `key` the same way. Desktop only.
+   fn set_account_text(&self, _key: &str, _text: &str) -> Result<(), DiscordError> {
       Err(DiscordError::NotOnThisPlatform)
    }
 

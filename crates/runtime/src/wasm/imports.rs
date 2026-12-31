@@ -111,6 +111,7 @@ use crate::{
             log as guest_log,
             messages,
             native,
+            links,
             rewrite,
             settings,
             sounds,
@@ -2125,6 +2126,21 @@ impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
       .ok_or("no thread")?
    }
 
+   async fn set_account_text(
+      accessor: &Accessor<T, Self>,
+      key: String,
+      text: String,
+   ) -> Result<(), String> {
+      off_thread(&owner(accessor), move || {
+         crate::platform()
+            .ok_or(crate::discord::DiscordError::NotStarted)
+            .and_then(|platform| platform.set_account_text(&key, &text))
+            .map_err(|err| err.to_string())
+      })
+      .await
+      .ok_or("no thread")?
+   }
+
    async fn voice(
       accessor: &Accessor<T, Self>,
       action: discord_write::VoiceAction,
@@ -2615,6 +2631,12 @@ impl<T: Send> stores::HostWithStore<T> for HasSelf<Guest> {
 impl http::Host for Guest {
    fn require_grant(&mut self) {}
 
+   fn open_url(&mut self, url: String) -> Result<(), ui::UiError> {
+      ui::Host::open_url(self, url)
+   }
+}
+
+impl links::Host for Guest {
    fn open_url(&mut self, url: String) -> Result<(), ui::UiError> {
       ui::Host::open_url(self, url)
    }
@@ -4075,6 +4097,14 @@ impl ui::Host for Guest {
       self.add_status_row(tag, action)
    }
 
+   fn add_attach_action(
+      &mut self,
+      tag: u32,
+      action: ui::MenuAction,
+   ) -> Result<Resource<crate::wasm::actions::Action>, ui::UiError> {
+      self.add_attach_row(tag, action)
+   }
+
    fn add_gif_action(
       &mut self,
       tag: u32,
@@ -4289,21 +4319,32 @@ fn send_mounted(id: u64, row: Option<u32>, event: UiEvent, channel: Option<u64>)
          let Some(handler) = exports.ui.as_ref() else {
             return Ok(());
          };
-         if let Some(target) = target {
-            accessor.with(|mut access| access.get().composers.push(target));
-         }
-         let result = handler.call_on_event(accessor, tag, event, place).await;
-         if let Some(target) = target {
-            accessor.with(|mut access| {
-               let held = &mut access.get().composers;
-               if let Some(at) = held.iter().position(|item| *item == target) {
-                  held.swap_remove(at);
-               }
-            });
-         }
-         result
+         let call = handler.call_on_event(accessor, tag, event, place);
+         pressed_in(accessor, target, call).await
       })
    }));
+}
+
+/// Runs `call`, a press in the message box `target`, during which the plugin
+/// may read that box and type into it.
+pub(crate) async fn pressed_in<R>(
+   accessor: &wasmtime::component::Accessor<Guest>,
+   target: Option<crate::ComposerTarget>,
+   call: impl Future<Output = R>,
+) -> R {
+   if let Some(target) = target {
+      accessor.with(|mut access| access.get().composers.push(target));
+   }
+   let result = call.await;
+   if let Some(target) = target {
+      accessor.with(|mut access| {
+         let held = &mut access.get().composers;
+         if let Some(at) = held.iter().position(|item| *item == target) {
+            held.swap_remove(at);
+         }
+      });
+   }
+   result
 }
 
 #[cfg(test)]
