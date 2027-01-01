@@ -343,6 +343,8 @@ struct HideChannels;
    grants: [rewrite, discord_read],
    description: "Hides channels you pick from a server's channel list, on this device only",
    version: "0.1.0",
+   // The first release that reads as a given account.
+   min_sunbird: "2026.12.25.1603",
    author: "Plyxen",
    platform: "desktop",
 )]
