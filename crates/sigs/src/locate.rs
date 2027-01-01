@@ -2264,15 +2264,9 @@ pub const LOCATORS: &[Locator] = &[
          if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
             return Ok("Windows x64 only".to_owned());
          }
-         badge::collect_accounts(ix, badge::unread_badge(ix)?.site)
+         badge::collect_accounts(ix)
             .map(|(site, apply)| format!("call at {site:#x}, apply at {apply:#x}"))
       },
-   },
-   #[cfg(desktop_locators)]
-   Locator {
-      name:     "unread badge",
-      families: DESKTOP,
-      run:      |ix| badge::unread_badge(ix).map(|patch| format!("{patch:x?}")),
    },
    #[cfg(desktop_locators)]
    Locator {
@@ -2794,6 +2788,25 @@ pub const LOCATORS: &[Locator] = &[
             row.label,
             args.window,
             args.app
+         ))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "text channel row",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.isa == crate::index::Isa::Aarch64 {
+            return Ok("unsupported desktop target".to_owned());
+         }
+         let Some(row) = channel::text_row(ix)? else {
+            return Ok("none on this build".to_owned());
+         };
+         Ok(format!(
+            "line {}, name +{:#x} added at {:#x}",
+            hookable(ix, row.line)?,
+            row.name,
+            row.site
          ))
       },
    },

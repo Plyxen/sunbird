@@ -486,10 +486,9 @@ pub static AUTOCOMPLETE: Locator<Autocomplete> =
    Locator::new("autocomplete::autocomplete", |ix| autocomplete::autocomplete(ix));
 pub static PENDING_COUNTS: Locator<PendingCounts> =
    Locator::new("counts::pending_counts", |ix| counts::pending_counts(ix));
-pub static UNREAD_BADGE: Locator<locate::CodePatch> =
-   Locator::new("badge::unread_badge", |ix| {
-      phoenix_sigs::locate::badge::unread_badge(ix)
-   });
+#[cfg(all(x86_desktop, windows))]
+pub static ACTIVE_BADGE: Locator<(usize, usize)> =
+   Locator::new("badge::collect_accounts", |ix| locate::badge::collect_accounts(ix));
 pub static SELECTABLE: Locator<Selectable> =
    Locator::new("selectable::selectable", |ix| selectable::selectable(ix));
 pub static SELECTION_COPY: Locator<usize> =
@@ -691,7 +690,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       #[cfg(x86_desktop)]
       &AUTOCOMPLETE,
       &PENDING_COUNTS,
-      &UNREAD_BADGE,
+      #[cfg(all(x86_desktop, windows))]
+      &ACTIVE_BADGE,
       &SELECTABLE,
       &SELECTION_COPY,
       &RAIL_ITEM,
@@ -835,7 +835,8 @@ pub fn get<T: Serialize + DeserializeOwned>(
 }
 
 /// Writes what changed for the next start, and logs how many results were
-/// reused.
+/// reused. After a critical patch failed the next start locates everything
+/// again, or a saved miss would keep Discord on No Access until its next update.
 pub fn save() {
    let Some(cache) = cache().take() else {
       return;
@@ -845,6 +846,10 @@ pub fn save() {
       cache.reused,
       cache.found
    );
+   if !crate::health::snapshot().critical_failures().is_empty() {
+      let _ = fs::remove_file(&cache.path);
+      return;
+   }
    if !cache.changed {
       return;
    }
@@ -854,7 +859,9 @@ pub fn save() {
 }
 
 /// This Discord file and these locators: the file's size and modification
-/// time, its unwind table or build ID, and the locators' source hash.
+/// time, its unwind table or build ID, this Sunbird's version, since some
+/// locators are in this crate, and the source hash of the rest, which a
+/// development build changes without a new version.
 fn key(image: &Image<'_>) -> String {
    let file = fs::metadata(&image.path).ok();
    let size = file.as_ref().map_or(0, fs::Metadata::len);
@@ -873,7 +880,11 @@ fn key(image: &Image<'_>) -> String {
       },
       |id| fnv(id.as_bytes()),
    );
-   format!("{}:{size}:{modified}:{build}", phoenix_sigs::SOURCE)
+   format!(
+      "{}:{}:{size}:{modified}:{build}",
+      phoenix_runtime::update::VERSION,
+      phoenix_sigs::SOURCE
+   )
 }
 
 fn fnv(bytes: &[u8]) -> u64 {
