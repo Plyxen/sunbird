@@ -5,6 +5,8 @@
 #![cfg(any(windows, target_os = "macos", target_os = "linux"))]
 
 mod accessories;
+#[cfg(all(x86_desktop, windows))]
+mod active_badge;
 mod app_icon;
 #[cfg(any(x86_desktop, target_os = "macos"))]
 mod autoscroll;
@@ -43,6 +45,7 @@ mod distro;
 mod edge_scroll;
 mod elements;
 mod double_click;
+#[cfg(x86_desktop)] mod edit_box;
 mod edits;
 #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
 mod embed_script;
@@ -151,7 +154,6 @@ mod timestamps;
 mod titlebar;
 mod toolbar;
 #[cfg(all(windows, x86_desktop))] mod typing_dots;
-mod unread_badge;
 mod user_link;
 mod user_panel;
 mod user_settings;
@@ -277,6 +279,7 @@ use crate::os::{
    Os,
 };
 
+pub use js::ui::intercept_send_body;
 #[cfg(target_os = "linux")]
 pub use safe_mode::begin as begin_safe_mode;
 
@@ -663,8 +666,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
       feature("headers", || headers::arm64::install(&image, &ix));
    }
    #[cfg(all(x86_desktop, windows))]
-   feature("active_account_badge", || unread_badge::active::install(&image, &ix));
-   feature("unread_badge", || unread_badge::install(&image, &ix));
+   feature("active_account_badge", || active_badge::install(&image, &ix));
    feature("counts", || counts::install(&image, &ix));
    feature("server_tooltip", || server_tooltip::install(&image, &ix));
    feature("folder_icons", || folder_icons::install(&image, &ix));
@@ -679,6 +681,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("icons", || icons::install(&image, &ix));
    feature("composer", || composer::install(&image, &ix));
    feature("composer_buttons", || composer::buttons::install(&image, &ix));
+   #[cfg(x86_desktop)]
+   feature("edit_box", || edit_box::install(&image, &ix));
    feature("gif_picker", || gif_picker::install(&image, &ix));
    feature("user_panel", || user_panel::install(&image, &ix));
    if X86_CODE {
@@ -807,7 +811,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    drop(ix);
    *PREPARED.lock().unwrap_or_else(PoisonError::into_inner) = Some((image, registry?));
    #[cfg(all(x86_desktop, windows))]
-   unread_badge::active::prepare(home);
+   active_badge::prepare(home);
    Ok(())
 }
 
@@ -846,7 +850,7 @@ pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
    if let Some((image, registry)) = prepared {
       let started = phoenix_runtime::start_hooked(&Desktop, image, registry, home, bundled);
       #[cfg(all(x86_desktop, windows))]
-      unread_badge::active::started();
+      active_badge::started();
       return started;
    }
    let started = (|| {
@@ -1067,6 +1071,10 @@ impl Platform for Desktop {
       user_settings::set_switch(key, on)
    }
 
+   fn set_account_text(&self, key: &str, text: &str) -> Result<(), DiscordError> {
+      user_settings::set_text(key, text)
+   }
+
    #[cfg(any(x86_desktop, target_os = "macos"))]
    fn voice(&self, action: phoenix_runtime::VoiceAction) -> Result<(), DiscordError> {
       voice::run(action)
@@ -1101,7 +1109,7 @@ impl Platform for Desktop {
       #[cfg(any(x86_desktop, all(target_os = "macos", target_arch = "aarch64")))]
       role_colors::account_switched();
       #[cfg(all(x86_desktop, windows))]
-      unread_badge::active::sync_front();
+      active_badge::sync_front();
    }
 
    fn front_account(&self) -> FrontAccount {
@@ -1119,7 +1127,7 @@ impl Platform for Desktop {
       if let FrontAccount::User(user) = front {
          role_colors::front_observed(&state.files_dir(), user);
          #[cfg(all(x86_desktop, windows))]
-         unread_badge::active::front_ready(user);
+         active_badge::front_ready(user);
       }
       front
    }
@@ -1510,6 +1518,7 @@ impl Platform for Desktop {
          Tweak::ExpandProfileRoles => Hold::ExpandRoles,
          Tweak::StayAfterForward => Hold::StayAfterForward,
          Tweak::NoDeleteConfirm => Hold::NoDeleteConfirm,
+         Tweak::RepliesWithoutPing => Hold::RepliesWithoutPing,
          Tweak::OpenUnloadedUsers => Hold::OpenUnloadedUsers,
          Tweak::SuperReactions => Hold::SuperReactions,
          Tweak::SpotifyKeepPlayingInVoice => Hold::Spotify(spotify::Tweak::NoAutoPause),
@@ -1599,7 +1608,9 @@ impl Platform for Desktop {
 
       #[derive(serde::Deserialize)]
       struct Selected {
-         channel_id: String,
+         channel_id: Option<String>,
+         #[serde(default)]
+         favorites: bool,
       }
 
       let Some(database) = phoenix_runtime::state()
@@ -1612,19 +1623,25 @@ impl Platform for Desktop {
       #[cfg(not(any(x86_desktop, arm64_desktop)))]
       let drawn = None::<u64>;
       let meta = |key| store::meta(&database, key).ok().flatten();
-      let channel = drawn.map(|channel| channel.to_string()).or_else(|| {
-         meta("selected")
-            .and_then(|raw| serde_json::from_str::<Selected>(&raw).ok())
-            .map(|selected| selected.channel_id)
+      let selected = std::cell::LazyCell::new(|| {
+         meta("selected").and_then(|raw| serde_json::from_str::<Selected>(&raw).ok())
       });
-      let guild = channel
-         .as_deref()
-         .and_then(|channel| channel.parse::<u64>().ok())
-         .and_then(|channel| here_guild::guild(&database, channel))
-         .map(|guild| guild.to_string());
+      let saved = || selected.as_ref()?.channel_id.as_deref()?.parse::<u64>().ok();
+      let holder = |channel| here_guild::guild(&database, channel);
+      let mut channel = drawn.or_else(saved);
+      let mut guild = channel.and_then(holder);
+      // Friends has no composer. Ignore the last server drawn there, but
+      // keep a server channel opened through Favorites.
+      if guild.is_some()
+         && folder_toggle::no_server_selected()
+         && !selected.as_ref().is_some_and(|page| page.favorites)
+      {
+         channel = saved().filter(|&id| holder(id).is_none());
+         guild = None;
+      }
       Here {
-         channel,
-         guild,
+         channel: channel.map(|id| id.to_string()),
+         guild:   guild.map(|id| id.to_string()),
          me:      meta("me")
             .and_then(|raw| serde_json::from_str::<Me>(&raw).ok())
             .map(|me| me.id),
@@ -1839,7 +1856,10 @@ impl Platform for Desktop {
    }
 
    fn open_url(&self, url: &str) -> Result<(), UiRefusal> {
-      open_url(url)
+      open_url(url).map_err(|err| {
+         log::warn!("open URL: {err}");
+         UiRefusal::Failed
+      })
    }
 
    fn discord_texts(&self, asked: &[(String, String)]) -> Vec<String> {
@@ -2871,19 +2891,37 @@ fn install_update(
    })
 }
 
-fn open_url(url: &str) -> Result<(), UiRefusal> {
-   // Windows may route discord:// to another client. Phoenix forwards a link
-   // passed on its command line to the running window.
-   #[cfg(windows)]
-   if url.strip_prefix("discord://-/users/").is_some_and(|id| id.parse::<u64>().is_ok()) {
-      return std::env::current_exe()
-         .and_then(|exe| std::process::Command::new(exe).arg(url).spawn())
-         .map(drop)
-         .map_err(|_| UiRefusal::Failed);
+fn open_url(url: &str) -> Result<(), phoenix_ui_desktop::Error> {
+   if phoenix_runtime::permissions::app_url(url) {
+      return phoenix_ui_desktop::open_app(url);
    }
-   phoenix_ui_desktop::open_url(url).map_err(|err| {
-      log::warn!("open URL: {err}");
-      UiRefusal::Failed
+   // The system handler may belong to a different client. Phoenix forwards
+   // page links on its command line to its running window.
+   if url == "discord://-/channels/@me" || cfg!(windows) && is_page_link(url) {
+      let child = std::env::current_exe()
+         .and_then(|exe| std::process::Command::new(exe).arg(url).spawn())
+         .map_err(|err| phoenix_ui_desktop::Error::Platform { message: err.to_string() })?;
+      // On Unix the child must be reaped. Some builds wait until Discord exits.
+      #[cfg(unix)]
+      std::thread::spawn(move || {
+         let mut child = child;
+         let _ = child.wait();
+      });
+      #[cfg(not(unix))]
+      drop(child);
+      return Ok(());
+   }
+   phoenix_ui_desktop::open_url(url)
+}
+
+/// Whether `url` names a page in Discord, like a message or a profile, and
+/// holds nothing else a command line could take another way.
+fn is_page_link(url: &str) -> bool {
+   url.strip_prefix("discord://-/").is_some_and(|page| {
+      !page.is_empty()
+         && page
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"/@-_".contains(&byte))
    })
 }
 
@@ -2891,4 +2929,20 @@ fn open_url(url: &str) -> Result<(), UiRefusal> {
 /// window messages.
 pub fn open_profile(id: u64) {
    std::thread::spawn(move || open_url(&format!("discord://-/users/{id}")));
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+   #[test]
+   fn only_plain_page_links_go_to_the_running_discord() {
+      use super::is_page_link;
+
+      assert!(is_page_link("discord://-/users/1"));
+      assert!(is_page_link("discord://-/channels/@me/1/2"));
+      assert!(is_page_link("discord://-/quest-home"));
+      assert!(!is_page_link("discord://-/"));
+      assert!(!is_page_link("discord://-/channels/1/2 --flag"));
+      assert!(!is_page_link("discord://-/users/1\""));
+      assert!(!is_page_link("https://discord.com/channels/1/2"));
+   }
 }

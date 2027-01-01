@@ -27,7 +27,10 @@ use std::{
 
 use phoenix_runtime::{
    DecorationHit,
-   plugin_list::matches_query,
+   plugin_list::{
+      PluginFilter,
+      matches_query,
+   },
    update::{
       self,
       Listed,
@@ -606,13 +609,6 @@ pub fn select_tab(tab: Tab) {
    UI_STATE.lock().unwrap_or_else(PoisonError::into_inner).tab = tab;
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PluginFilter {
-   All,
-   Enabled,
-   Disabled,
-}
-
 #[derive(Clone)]
 struct UiState {
    tab:                 Tab,
@@ -1028,6 +1024,7 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
 fn open_add_repository() {
    crate::modal::open_prompt(crate::modal::Prompt {
       title:     "Plugin repository: an https:// index URL or a GitHub owner/repo".to_owned(),
+      submit:    "Add",
       on_submit: Arc::new(confirm_repository),
    });
 }
@@ -2991,6 +2988,12 @@ fn inline_row(b: &Builder, pieces: &[Piece], font_px: f32) -> RawDiv {
 /// 100% zoom.
 pub const NAME_PIECE_PX: f32 = 13.0;
 
+/// `pieces` in a row, as after a name.
+#[cfg(x86_desktop)]
+pub fn pieces_row(pieces: &[Piece]) -> Option<RawDiv> {
+   Some(inline_row(&Builder::new(SYMBOLS.get()?), pieces, NAME_PIECE_PX))
+}
+
 /// The box an icon gets in a row of `font_px` text, in px at 100% zoom.
 pub const fn icon_px(font_px: f32) -> f32 {
    font_px + 3.0
@@ -3260,24 +3263,6 @@ pub fn render_sunbird_page(
    let plugins = phoenix_runtime::plugins();
    page::render(&b, &ui, &plugins, sret, window, app);
    true
-}
-
-impl PluginFilter {
-   const fn label(self) -> &'static str {
-      match self {
-         Self::All => "Show All",
-         Self::Enabled => "Show Enabled",
-         Self::Disabled => "Show Disabled",
-      }
-   }
-
-   const fn keeps(self, plugin: &phoenix_runtime::PluginInfo) -> bool {
-      match self {
-         Self::All => true,
-         Self::Enabled => plugin.state.is_on(),
-         Self::Disabled => !plugin.state.is_on(),
-      }
-   }
 }
 
 impl CatalogGroup {

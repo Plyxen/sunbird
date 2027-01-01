@@ -46,6 +46,7 @@ use phoenix_runtime::{
    ImageLens,
    Look,
    LookError,
+   MenuSide,
    MenuTarget,
    MountSlot,
    Notice,
@@ -73,6 +74,7 @@ use phoenix_runtime::{
    WasmTab,
    account::FrontAccount,
    capabilities::{
+      self,
       MobileSlot,
       MobileTweak,
    },
@@ -107,6 +109,13 @@ pub const ACCOUNT: u64 = 1;
 
 type Delivery = Box<dyn FnOnce() + Send>;
 
+/// Where a menu row was put: on `side` of Discord's own `row`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Placement {
+   pub side: MenuSide,
+   pub row:  String,
+}
+
 struct State {
    query:    Option<[Delivery; 2]>,
    answer:   Option<Delivery>,
@@ -120,6 +129,8 @@ struct State {
    host:     Host,
    /// Menu rows by the menu they sit in, with their labels and registered children.
    actions:  Vec<(MenuTarget, String, Vec<String>, u64)>,
+   /// The menu rows put beside one of Discord's own, by id.
+   placed:   BTreeMap<u64, Placement>,
    /// Buttons on message media, with their labels.
    media:    Vec<(String, u64)>,
    /// The status each scripted Discord request gets, and the body when the
@@ -147,6 +158,8 @@ struct State {
    file:     Option<Result<bool, UiRefusal>>,
    /// The tweaks the plugins hold.
    tweaks:   Vec<(u64, Tweak)>,
+   /// A tweak this client's build turned out to lack.
+   lacks:    Option<Tweak>,
    /// The parts of Discord the plugins keep hidden, by the host's id.
    hidden:   Vec<(u64, String)>,
    /// What sites other than Discord answer, by the start of the URL.
@@ -297,6 +310,16 @@ pub struct Recorder(Mutex<Option<State>>);
 
 pub static RECORDER: Recorder = Recorder(Mutex::new(None));
 
+/// Held by Discord's network thread while it hands the client a response.
+static NETWORK: Mutex<()> = Mutex::new(());
+
+/// Runs `hand_over` as Discord's network thread hands the client a response,
+/// so nothing a plugin sends leaves before it returns.
+pub fn on_network<R>(hand_over: impl FnOnce() -> R) -> R {
+   let _network = NETWORK.lock().unwrap_or_else(PoisonError::into_inner);
+   hand_over()
+}
+
 pub fn record(line: String) {
    RECORDER.with(|state| state.trace.push(line));
 }
@@ -316,6 +339,7 @@ impl Recorder {
             kept:     BTreeSet::new(),
             host:     Host::Linux,
             actions:  Vec::new(),
+            placed:   BTreeMap::new(),
             media:    Vec::new(),
             replies:  Vec::new(),
             requests: Vec::new(),
@@ -332,6 +356,7 @@ impl Recorder {
             imported: Vec::new(),
             file:     None,
             tweaks:   Vec::new(),
+            lacks:    None,
             hidden:   Vec::new(),
             web:          Vec::new(),
             voice_status: BTreeMap::new(),
@@ -360,6 +385,10 @@ impl Recorder {
    /// Answers as `host`'s client from here on, refusing the calls it lacks.
    pub fn run_as(&self, host: Host) {
       self.with(|state| state.host = host);
+   }
+
+   pub fn lack(&self, tweak: Tweak) {
+      self.with(|state| state.lacks = Some(tweak));
    }
 
    pub fn on_query(&self, deliveries: [Delivery; 2]) {
@@ -416,6 +445,11 @@ impl Recorder {
       })
    }
 
+   /// Where action `id` was put.
+   pub fn action_place(&self, id: u64) -> Option<Placement> {
+      self.with(|state| state.placed.get(&id).cloned())
+   }
+
    /// The submenu labels registered on action `id`.
    pub fn action_children(&self, id: u64) -> Vec<String> {
       self.with(|state| {
@@ -462,6 +496,12 @@ impl Recorder {
 
    pub fn page(&self) -> Option<(u64, PageSpec)> {
       self.with(|state| state.page.clone())
+   }
+
+   /// Takes page `id` off the screen, as Discord does when it is dismissed.
+   pub fn dismiss_page(&self, id: u64) {
+      self.free(&format!("page {id}"));
+      self.with(|state| state.page.take_if(|(open, _)| *open == id));
    }
 
    pub fn voice_status(&self) -> Option<String> {
@@ -768,6 +808,7 @@ impl Platform for Recorder {
          String::from_utf8_lossy(&body)
       ));
       let request = Api::parse(method, path, &body).ok_or(DiscordError::Unsupported)?;
+      drop(NETWORK.lock().unwrap_or_else(PoisonError::into_inner));
       self.with(|state| {
          state.raw.push(RawRequest {
             method: method.to_owned(),
@@ -875,6 +916,14 @@ impl Platform for Recorder {
       self.with(|state| state.discord.set_switch(key, on))
    }
 
+   fn set_account_text(&self, key: &str, text: &str) -> Result<(), DiscordError> {
+      self.asked(format!("set_account_text {key} {text}"), |host| {
+         host.desktop().then_some(()).ok_or(DiscordError::NotOnThisPlatform)
+      })?;
+
+      self.with(|state| state.discord.set_text(key, text))
+   }
+
    fn share_screen(&self, source: &str, sound: Option<bool>) -> Result<(), DiscordError> {
       self.asked(
          format!("share_screen {source:?} {sound:?}"),
@@ -973,10 +1022,13 @@ impl Platform for Recorder {
    fn started(&self, _first_run: bool, _plugins: &[String]) {}
 
    fn here(&self) -> Here {
-      Here {
-         channel: self.with(|state| state.discord.open().map(|channel| channel.to_string())),
-         ..Here::default()
-      }
+      self.with(|state| {
+         Here {
+            channel: state.discord.open().map(|channel| channel.to_string()),
+            guild: state.discord.open_server().map(|server| server.to_string()),
+            ..Here::default()
+         }
+      })
    }
 
    fn refresh(&self) {}
@@ -1010,10 +1062,12 @@ impl Platform for Recorder {
       );
 
       self.asked(line, |host| {
-         if host.desktop() {
-            Ok(())
-         } else {
+         if !host.desktop() {
             action.target.on_mobile()
+         } else if action.target == MenuTarget::Attach && matches!(host, Host::Macos) {
+            Err(UiRefusal::NotOnThisPlatform)
+         } else {
+            Ok(())
          }
       })?;
 
@@ -1062,7 +1116,10 @@ impl Platform for Recorder {
    fn unmount(&self, id: u64) {
       record(format!("unmount {id:?}"));
       self.free(&format!("button {id}"));
-      self.with(|state| state.icons.retain(|(held, ..)| *held != id));
+      self.with(|state| {
+         state.icons.retain(|(held, ..)| *held != id);
+         state.buttons.retain(|(.., held)| *held != id);
+      });
    }
 
    fn remove_shortcut(&self, id: u64) {
@@ -1170,7 +1227,26 @@ impl Platform for Recorder {
    fn action_removed(&self, action: &WasmAction) {
       record(format!("action_removed {action:?}"));
       self.free(&format!("action {}", action.id));
-      self.with(|state| state.actions.retain(|(.., id)| *id != action.id));
+      self.with(|state| {
+         state.actions.retain(|(.., id)| *id != action.id);
+         state.placed.remove(&action.id);
+      });
+   }
+
+   fn place_action(&self, id: u64, side: MenuSide, row: &str) -> Result<(), UiRefusal> {
+      self.asked(format!("action_placed {side:?} {row:?}"), |host| {
+         if host.desktop() {
+            capabilities::on_desktop_beside(row)
+         } else {
+            side.on_mobile(row)
+         }
+      })?;
+      let place = Placement {
+         side,
+         row: row.to_owned(),
+      };
+      self.with(|state| state.placed.insert(id, place));
+      Ok(())
    }
 
    fn gif_action_removed(&self, action: &WasmGifAction) {
@@ -1551,6 +1627,9 @@ impl Platform for Recorder {
          }
          MobileTweak::try_from(tweak).map(drop)
       })?;
+      if self.with(|state| state.lacks == Some(tweak)) {
+         return Err(UiRefusal::NotFoundInThisBuild);
+      }
 
       if let Tweak::StreamCodecs(options) = tweak {
          phoenix_runtime::codecs::ready();
