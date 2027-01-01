@@ -754,6 +754,8 @@ struct DiscordQuests;
    grants: [discord_read],
    description: "Read-only quest board with progress, rewards, and deadlines",
    version: "0.1.0",
+   // The first release that reads as a given account.
+   min_sunbird: "2026.12.25.1603",
    author: "Plyxen",
 )]
 impl Plugin for DiscordQuests {
